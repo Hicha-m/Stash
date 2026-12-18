@@ -2,6 +2,9 @@ package com.stash.core.data.supporter
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import com.google.common.truth.Truth.assertThat
+import com.stash.core.data.FakeKeystore
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
@@ -25,13 +28,14 @@ class SupporterRepositoryTest {
     @get:Rule val tmp = TemporaryFolder()
 
     private val server = MockWebServer()
+    private val phone = FakeKeystore()
     private val scopes = mutableListOf<CoroutineScope>()
     private lateinit var repo: SupporterRepository
 
     @Before fun setUp() {
         server.start()
         // The tip-jar URL as BuildConfig has it: the bare Worker, sometimes with a trailing path.
-        repo = SupporterRepository(null, OkHttpClient(), server.url("/supporters.json").toString())
+        repo = SupporterRepository(null, OkHttpClient(), server.url("/supporters.json").toString(), phone.seal)
     }
 
     @After fun tearDown() {
@@ -118,7 +122,7 @@ class SupporterRepositoryTest {
     }
 
     @Test fun `no tip-jar URL in the build is not configured, with no request`() = runBlocking {
-        val bare = SupporterRepository(null, OkHttpClient(), "")
+        val bare = SupporterRepository(null, OkHttpClient(), "", phone.seal)
         assertThat(bare.claimStart("a@b.co")).isEqualTo(ClaimResult.NotConfigured)
         assertThat(bare.claimVerify("a@b.co", "123456")).isEqualTo(ClaimResult.NotConfigured)
     }
@@ -133,12 +137,13 @@ class SupporterRepositoryTest {
         fun open(): SupporterRepository {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO).also { scopes += it }
             val store = PreferenceDataStoreFactory.create(scope = scope) { file }
-            return SupporterRepository(store, OkHttpClient(), server.url("/").toString(), scope)
+            return SupporterRepository(store, OkHttpClient(), server.url("/").toString(), phone.seal, scope)
         }
         val first = open()
         server.enqueue(json(200, """{"token":"tok.en"}"""))
         assertThat(first.claimVerify("a@b.co", "123456")).isEqualTo(ClaimResult.Unlocked)
         scopes.removeAt(0).coroutineContext[Job]!!.cancelAndJoin() // the "process" ends; one DataStore per file
+        assertThat(file.readText(Charsets.ISO_8859_1)).doesNotContain("tok.en")
 
         val second = open()
         assertThat(second.tokenNow()).isEqualTo("tok.en")
@@ -147,5 +152,51 @@ class SupporterRepositoryTest {
         scopes.removeAt(0).coroutineContext[Job]!!.cancelAndJoin()
 
         assertThat(open().tokenNow()).isNull()
+    }
+
+    @Test fun `a token an older version saved readable still works, and is sealed`() = runBlocking {
+        val file = File(tmp.root, "supporter.preferences_pb")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO).also { scopes += it }
+        val store = PreferenceDataStoreFactory.create(scope = scope) { file }
+        store.edit { it[stringPreferencesKey("token")] = "tok.old" }
+        val repo = SupporterRepository(store, OkHttpClient(), server.url("/").toString(), phone.seal, scope)
+        assertThat(repo.tokenNow()).isEqualTo("tok.old")
+        kotlinx.coroutines.withTimeout(5_000) { while ("tok.old" in file.readText(Charsets.ISO_8859_1)) kotlinx.coroutines.delay(10) }
+        assertThat(repo.tokenNow()).isEqualTo("tok.old")
+    }
+
+    @Test fun `a pass is asked for with the token, kept while it holds, and asked for again when it has run out or is refused`() = runBlocking {
+        assertThat(repo.opusPass()).isEqualTo(OpusPass.None)
+        server.enqueue(json(200, """{"token":"tok.sig"}"""))
+        repo.claimVerify("fan@example.com", "123456")
+        server.takeRequest(2, TimeUnit.SECONDS)
+
+        server.enqueue(json(200, """{"pass":"p1.sig","exp":2000}"""))
+        assertThat(repo.opusPass(nowMs = 1_000_000)).isEqualTo(OpusPass.Ok("p1.sig"))
+        val req = server.takeRequest(2, TimeUnit.SECONDS)!!
+        assertThat(req.path).isEqualTo("/claim/pass")
+        assertThat(req.body.readUtf8()).isEqualTo("""{"token":"tok.sig"}""")
+        // Still good: no request.
+        assertThat(repo.opusPass(nowMs = 1_500_000)).isEqualTo(OpusPass.Ok("p1.sig"))
+        assertThat(server.requestCount).isEqualTo(2)
+        // About to run out, then refused by the Worker: a new one each time.
+        server.enqueue(json(200, """{"pass":"p2.sig","exp":9000}"""))
+        assertThat(repo.opusPass(nowMs = 1_950_000)).isEqualTo(OpusPass.Ok("p2.sig"))
+        server.enqueue(json(200, """{"pass":"p3.sig","exp":9000}"""))
+        assertThat(repo.opusPass(fresh = true, nowMs = 1_950_000)).isEqualTo(OpusPass.Ok("p3.sig"))
+
+        server.enqueue(json(403, """{"error":"lapsed","until":1700}"""))
+        assertThat(repo.opusPass(fresh = true)).isEqualTo(OpusPass.Lapsed(1700))
+        server.enqueue(json(401, """{"error":"reclaim"}"""))
+        assertThat(repo.opusPass()).isEqualTo(OpusPass.Reclaim)
+        server.enqueue(json(503, """{"error":"unavailable"}"""))
+        assertThat(repo.opusPass()).isEqualTo(OpusPass.Unknown)
+        // A new claim starts over: the old pass is not another token's.
+        server.enqueue(json(200, """{"pass":"p4.sig","exp":99999999999}"""))
+        assertThat(repo.opusPass()).isEqualTo(OpusPass.Ok("p4.sig"))
+        server.enqueue(json(200, """{"token":"tok2.sig"}"""))
+        repo.claimVerify("fan@example.com", "123456")
+        server.enqueue(json(403, """{"error":"lapsed","until":5}"""))
+        assertThat(repo.opusPass()).isEqualTo(OpusPass.Lapsed(5))
     }
 }

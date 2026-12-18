@@ -1,5 +1,20 @@
 package com.stash.core.data.weblink
 
+import com.stash.core.data.weblink.account.AccountCreateBody
+import com.stash.core.data.weblink.account.AccountCreated
+import com.stash.core.data.weblink.account.AccountDeleteBody
+import com.stash.core.data.weblink.account.AccountInfo
+import com.stash.core.data.weblink.account.AccountLogin
+import com.stash.core.data.weblink.account.AccountLoginBody
+import com.stash.core.data.weblink.account.AccountPasswordBody
+import com.stash.core.data.weblink.account.AccountRecoveryBody
+import com.stash.core.data.weblink.account.AccountResetBody
+import com.stash.core.data.weblink.account.AccountResetDone
+import com.stash.core.data.weblink.account.AccountStart
+import com.stash.core.data.weblink.account.PasswordChanged
+import com.stash.core.data.weblink.account.RecordChoice
+import com.stash.core.data.weblink.account.RecordSet
+import com.stash.core.data.weblink.account.TicketJoinBody
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -28,6 +43,13 @@ sealed interface SyncResult<out T> {
 
         /** `409 epoch`'s current epoch, when the answer carries one. */
         val epoch: Int? get() = (body?.get("epoch") as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+
+        /** `429 wait`: seconds until the next try, from `Retry-After` or the body's `retryAfter`. */
+        val waitSeconds: Long? get() = retryAfterSeconds
+            ?: (body?.get("retryAfter") as? JsonPrimitive)?.takeUnless { it.isString }?.content?.toLongOrNull()
+
+        /** `409 account_envelope` / `devices_changed` in an account's space: the account key the space wants the key sealed to. */
+        val accountKeyEpoch: Int? get() = ((body?.get("account") as? JsonObject)?.get("keyEpoch") as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
     }
 
     /** Never reached the Worker, or no answer in time: offline, DNS, TLS, a timeout. Worth retrying. */
@@ -59,6 +81,27 @@ object SyncErrorCode {
     const val RATE_LIMITED = "rate_limited"
     const val DAILY_LIMIT = "daily_limit"
     const val UNAVAILABLE = "unavailable"
+
+    /** Playlist covers (sync-v1 §12.7): the space holds as many as it may, or has no room for this one. */
+    const val COVERS_FULL = "covers_full"
+    const val TOO_LARGE = "too_large"
+
+    // Accounts (README "Accounts").
+    /** A wrong name or password, a used or stale ticket: one answer for all of them. */
+    const val DENIED = "denied"
+
+    /** Too many wrong tries from this network: `429`, with how long to wait. */
+    const val WAIT = "wait"
+    const val TAKEN = "taken"
+    const val HAS_ACCOUNT = "has_account"
+
+    /** "Unlink everything" on an account's space: delete the account instead. */
+    const val ACCOUNT = "account"
+
+    /** A rotation in an account's space without the key sealed to the account's current key. */
+    const val ACCOUNT_ENVELOPE = "account_envelope"
+    const val SALT = "salt"
+    const val NO_ACCOUNT = "no_account"
 
     /** The code of an answer that had no error body (a proxy's page, an empty 5xx). */
     const val HTTP = "http"
@@ -113,6 +156,8 @@ data class SpaceInfo(
     val serverTime: Long = 0,
     /** The mirror's current snapshot, or null when the space has none (sync-v1 §5.4). */
     val snapshot: SnapshotMeta? = null,
+    /** Only an account's space says so (README "What changes in an account's space"). */
+    val account: com.stash.core.data.weblink.account.SpaceAccount? = null,
 )
 
 /** Where the mirror's snapshot stands: after log entry [uptoSeq], in [parts] parts, sealed under [epoch]. */
@@ -157,6 +202,8 @@ data class RotateBody(
     val envelopes: Map<String, SyncEnvelope>,
     val labels: Map<String, SyncEnvelope>? = null,
     val config: SyncEnvelope? = null,
+    /** An account's space only: the `account.keyEpoch` that `envelopes.acct` was sealed for. Left out everywhere else. */
+    val accountEpoch: Int? = null,
 )
 
 @Serializable
@@ -194,6 +241,22 @@ data class InboxList(val sends: List<InboxListing> = emptyList())
 /** One part of a send (`GET …/inbox/{sendId}/{part}`). */
 @Serializable
 data class InboxPart(val sendId: String, val part: Int, val count: Int, val from: String = "", val serverAt: Long = 0, val env: SyncEnvelope)
+
+/** One stored cover in `GET …/covers` (sync-v1 §12.7): its id, the bytes of its envelope, and when it was stored. */
+@Serializable
+data class CoverListing(val cid: String, val size: Long = 0, val uploadedAt: Long = 0)
+
+/** `GET …/covers`: the space's covers and its totals (what a device looks at to see whether there is room). */
+@Serializable
+data class CoverList(val covers: List<CoverListing> = emptyList(), val count: Int? = null, val bytes: Long? = null, val serverTime: Long = 0)
+
+/** `PUT …/covers/{cid}`: `201` for a new cover, `200` for the same envelope again. */
+@Serializable
+data class CoverStored(val cid: String, val size: Long = 0, val uploadedAt: Long = 0)
+
+/** `GET …/covers/{cid}`: the sealed picture. */
+@Serializable
+data class CoverGot(val cid: String, val uploadedAt: Long = 0, val env: SyncEnvelope? = null)
 
 /**
  * The stash-sync routes the phone uses for pairing and device management (spec §6.2, sync-v1 §3.4–3.6). Every id is in the
@@ -254,4 +317,49 @@ interface SyncApi {
 
     /** Deletes a send (the receiver, done with it; or the sender, taking it back). */
     suspend fun deleteInbox(auth: DeviceAuth, spaceId: String, sendId: String): SyncResult<Unit>
+
+    // -------------------------------------------------------------------------------------------- playlist covers (sync-v1 §12.7)
+    // Defaults answer as a service without these routes does (`404`), so a fake that never heard of covers needs nothing.
+
+    /** The space's covers and totals. */
+    suspend fun coverList(auth: DeviceAuth, spaceId: String): SyncResult<CoverList> = SyncResult.Error(404, SyncErrorCode.NOT_FOUND)
+
+    /**
+     * Stores a sealed cover under [cid]. `409 exists`: another envelope is stored under it; `413 covers_full` / `too_large`;
+     * any other `4xx` (a `404` from a service without the routes, a `429`) is a refusal too.
+     */
+    suspend fun putCover(auth: DeviceAuth, spaceId: String, cid: String, env: SyncEnvelope): SyncResult<CoverStored> =
+        SyncResult.Error(404, SyncErrorCode.NOT_FOUND)
+
+    /** A stored cover; `404 not_found` when it isn't there. */
+    suspend fun getCover(auth: DeviceAuth, spaceId: String, cid: String): SyncResult<CoverGot> = SyncResult.Error(404, SyncErrorCode.NOT_FOUND)
+
+    /** Deletes a cover: `204`, also when it wasn't there. */
+    suspend fun deleteCover(auth: DeviceAuth, spaceId: String, cid: String): SyncResult<Unit> = SyncResult.Error(404, SyncErrorCode.NOT_FOUND)
+
+    // -------------------------------------------------------------------------------------------- accounts (README "Accounts")
+    // A member's routes name the caller's space in `X-Stash-Space`; the space checks the device and names its account.
+
+    /** The Argon2id parameters and salt for [name]: the same shape whether or not the name has an account. */
+    suspend fun accountStart(name: String): SyncResult<AccountStart>
+
+    /** Makes the account, around a new space or the caller's own. `409 taken`, `409 has_account`, `409 rotation_due` / `epoch`. */
+    suspend fun accountCreate(auth: DeviceAuth, body: AccountCreateBody): SyncResult<AccountCreated>
+
+    /** Signs in: `401 denied` for a wrong name or proof alike, `429 wait` after too many tries. Adds no device. */
+    suspend fun accountLogin(body: AccountLoginBody): SyncResult<AccountLogin>
+
+    /** Adds the device a sign-in named, once, with its ticket. `401 denied`, `409 full` / `member` / `epoch`. */
+    suspend fun joinByTicket(auth: DeviceAuth, spaceId: String, body: TicketJoinBody): SyncResult<Joined>
+
+    suspend fun account(auth: DeviceAuth, spaceId: String): SyncResult<AccountInfo>
+    suspend fun accountPassword(auth: DeviceAuth, spaceId: String, body: AccountPasswordBody): SyncResult<PasswordChanged>
+    suspend fun accountRecovery(auth: DeviceAuth, spaceId: String, body: AccountRecoveryBody): SyncResult<Unit>
+
+    /** Sign out everywhere. `409 epoch` (with the current epoch) before anything changes. */
+    suspend fun accountReset(auth: DeviceAuth, spaceId: String, body: AccountResetBody): SyncResult<AccountResetDone>
+    suspend fun accountRecord(auth: DeviceAuth, spaceId: String, body: RecordChoice): SyncResult<RecordSet>
+
+    /** Deletes the account and its space; needs the password proof (`401 denied`, counted like a sign-in). */
+    suspend fun accountDelete(auth: DeviceAuth, spaceId: String, body: AccountDeleteBody): SyncResult<Unit>
 }

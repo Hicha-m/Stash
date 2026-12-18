@@ -10,11 +10,14 @@ import com.stash.core.data.db.entity.PlaylistTrackCrossRef
 import com.stash.core.data.db.entity.TrackEntity
 import com.stash.core.data.listening.ListeningDay
 import com.stash.core.data.social.stash.StashLikedPlaylistRepository
+import com.stash.core.data.weblink.Base64Url
+import com.stash.core.data.weblink.SyncCrypto
 import com.stash.core.data.weblink.WebSongs
 import com.stash.core.data.weblink.handoff.HandoffSongMatcher
 import com.stash.core.data.weblink.handoff.MirrorIdentities
 import com.stash.core.data.weblink.handoff.WireSong
 import com.stash.core.data.weblink.merge.Follow
+import com.stash.core.data.weblink.merge.LikeOrigins
 import com.stash.core.data.weblink.merge.LikedSong
 import com.stash.core.data.weblink.merge.PlayRec
 import com.stash.core.data.weblink.merge.PlaysMerge
@@ -44,6 +47,17 @@ class RoomMirrorLibrary internal constructor(
     private val liked: StashLikedPlaylistRepository,
     private val aliases: AliasStore,
     private val onward: PhoneOnward = PhoneOnward.None,
+    /**
+     * How many songs of a playlist the mirror carries: [MirrorWire.MAX_PL_ITEMS] in the app. A test seam, as the engine's
+     * part size is: a playlist past the cap needs 10,000 rows otherwise.
+     */
+    private val cap: Int = MirrorWire.MAX_PL_ITEMS,
+    /**
+     * Where this phone's playlist covers live: `playlist_covers/<playlist id>.jpg`, as the cover picker writes them
+     * (`PlaylistImageHelper`), with `art_url` = `file://<path>?v=<time>`. Null: no covers (a test that has none).
+     */
+    private val coverDir: java.io.File? = null,
+    /** Last, so a test can pass the clock as a trailing lambda. */
     private val now: () -> Long = System::currentTimeMillis,
 ) : MirrorLibrary {
     @Inject constructor(
@@ -56,6 +70,7 @@ class RoomMirrorLibrary internal constructor(
         database, matcher, liked,
         PrefsAliasStore(context.getSharedPreferences(FileMirrorStore.MAP_PREFS, android.content.Context.MODE_PRIVATE)),
         onward,
+        coverDir = java.io.File(context.filesDir, COVER_DIR),
     )
 
     /** Tests: the aliases in memory. */
@@ -101,15 +116,32 @@ class RoomMirrorLibrary internal constructor(
 
     private fun wire(row: MirrorDao.MirrorSong): WireSong? = aliasOf(row.id, row.title, row.artist, row.isrc) ?: songOf(row)
 
-    override suspend fun forget() = io { aliases.clear() }
+    override suspend fun forget() = io {
+        aliases.clear()
+        // The playlists the mirror made stay, as this phone's own: none keeps the key an arrival would find it by
+        // ([putPlaylist]), so a sign-in's first merge decides about each (same songs = one, else two), as for any device.
+        dao.releaseMirrored()
+        Unit
+    }
 
     override suspend fun likes(): List<LikedSong<WireSong>> = io {
         val seen = HashSet<Long>()
-        dao.likes().mapNotNull { r ->
+        val rows = dao.likes()
+        // Where each is liked (sync-v1 §7.1 rule 7): the export's reading of the same lists (Send to computer's `liked_on`).
+        val places = HashMap<Long, MutableList<String>>()
+        for (p in database.webLibraryExportDao().likePlaces()) {
+            val place = p.place ?: continue
+            places.getOrPut(p.trackId) { ArrayList(2) }.add(place)
+        }
+        rows.mapNotNull { r ->
             if (!seen.add(r.song.id)) return@mapNotNull null
-            wire(r.song)?.let { LikedSong(it, external = !r.stash) }
+            val here = places[r.song.id].orEmpty()
+            val origins = LikeOrigins.originsIn(if (r.stash) here + LikeOrigins.STASH else here.filter { it != LikeOrigins.STASH })
+            wire(r.song)?.let { LikedSong(it, external = !r.stash, likedOn = origins) }
         }
     }
+
+    override suspend fun likeServices(): Set<String> = io { LikeOrigins.originsIn(dao.likeServices()).toSet() }
 
     override suspend fun setLikes(on: List<WireSong>, off: List<WireSong>, at: Long): LikeWrite = io {
         val newLikes = ArrayList<Pair<WireSong, Long>>()
@@ -202,10 +234,35 @@ class RoomMirrorLibrary internal constructor(
     override suspend fun playlist(localId: Long): LocalVersion? = io {
         val p = database.playlistDao().getById(localId)?.takeIf { it.isActive } ?: return@io null
         val follow = database.webLibraryExportDao().followedMixes().firstOrNull { it.playlistId == localId }?.let { Follow(it.shareId, it.version) }
-        LocalVersion(nameOf(p.name), dao.playlistItems(localId, MirrorWire.MAX_PL_ITEMS).mapNotNull { wire(it.song) }, follow, isSynced(p))
+        val rows = rowsOf(localId)
+        LocalVersion(
+            nameOf(p.name), rows.rows.mapNotNull { it.second }, follow, isSynced(p),
+            held = rows.rows.count { it.second == null }, overCap = rows.overCap, order = rows.rows.map { it.first },
+        )
     }
 
-    override suspend fun putPlaylist(localId: Long?, mirrorId: String, name: String, items: List<WireSong>): PutPlaylist = io {
+    /**
+     * A playlist's rows in the order the screen shows them: each row's track id and the song as the mirror carries it, null
+     * for a row it doesn't (a song it can't describe, and every one past the first [cap] it can). [overCap]: a song it could
+     * describe is past that cap.
+     */
+    private class Rows(val rows: List<Pair<Long, WireSong?>>, val overCap: Boolean)
+
+    private suspend fun rowsOf(playlistId: Long): Rows {
+        var carried = 0
+        var overCap = false
+        val rows = dao.playlistItems(playlistId, Int.MAX_VALUE).map { r ->
+            val s = wire(r.song)
+            r.song.id to when {
+                s == null -> null
+                carried < cap -> s.also { carried++ }
+                else -> null.also { overCap = true }
+            }
+        }
+        return Rows(rows, overCap)
+    }
+
+    override suspend fun putPlaylist(localId: Long?, mirrorId: String, name: String, items: List<WireSong>, shown: List<Long>?): PutPlaylist = io {
         val playlists = database.playlistDao()
         // Throws (MirrorMatchException) when a batch couldn't be matched: nothing is written then (review B2).
         val rows = matcher.matchAll(items, mirror = true, identities = identities)
@@ -226,12 +283,23 @@ class RoomMirrorLibrary internal constructor(
                 if (!existing.isActive) playlists.setActiveById(id, true)
                 if (existing.name != name) playlists.updateName(id, name)
             }
-            if (playlists.getOrderedTrackIdsForPlaylist(id) != ids) {
+            // The rows the mirror doesn't carry stay where they were (review M4): a file with no tags is never another
+            // device's to remove, and neither is a song past the cap the version couldn't name.
+            val now = if (existing != null) rowsOf(id).rows.map { (t, s) -> t to (s != null) } else emptyList()
+            // Changed here since the run read it ([shown]: a move in Edit order, say): the listener's order stays, and the next
+            // run reads it and sends it. Reset over it, the move would be lost for good (review M-g).
+            val changedSinceRead = shown != null && existing != null && now.map { it.first } != shown
+            val tracks = keepHeld(ids, now)
+            if (playlists.getOrderedTrackIdsForPlaylist(id) != tracks) {
                 dao.clearPlaylist(id)
-                val now = Instant.now()
-                ids.forEachIndexed { i, t -> playlists.insertCrossRef(PlaylistTrackCrossRef(playlistId = id, trackId = t, position = i, addedAt = now, locallyAdded = true)) }
-                playlists.updateTrackCount(id, ids.size)
+                val added = Instant.now()
+                tracks.forEachIndexed { i, t -> playlists.insertCrossRef(PlaylistTrackCrossRef(playlistId = id, trackId = t, position = i, addedAt = added, locallyAdded = true)) }
+                playlists.updateTrackCount(id, tracks.size)
             }
+            // The order written is the merged one, this phone's own Edit order already in it ([playlist] reads that order).
+            // The listener's order left on top would show the order from before the merge, and the next run would send it back.
+            val order = database.playlistOrderDao()
+            if (!changedSinceRead && order.memberIdsInOrder(id) != tracks) order.reset(id)
             PutPlaylist(id, held)
         }
     }
@@ -242,6 +310,118 @@ class RoomMirrorLibrary internal constructor(
             dao.clearPlaylist(localId)
             database.playlistDao().deleteById(localId)
         }
+        // Its cover picture goes with it (the space keeps the record for 30 days: a playlist that comes back takes it again).
+        coverDir?.let { dir -> runCatching { dir.listFiles { f -> coverNames(localId).matches(f.name) }?.forEach { it.delete() } } }
+        coverCache.remove(localId)
+        Unit
+    }
+
+    // -------------------------------------------------------------------------------------------- covers (sync-v1 §12)
+
+    /** The hash read from each playlist's cover file, once per `art_url` (it carries the time it was written). */
+    private val coverCache = java.util.concurrent.ConcurrentHashMap<Long, Pair<String, LocalCover>>()
+
+    /** This phone's cover files for playlist [id]: `<id>.jpg` (the picker's) or `<id>-<stamp>.jpg` (the mirror's, one per write). */
+    private fun coverNames(id: Long) = com.stash.core.data.db.PlaylistCoverFiles.namesOf(id)
+
+    /** The cover file [url] (a playlist's `art_url`) names when it is one of this phone's own for playlist [id], else null. */
+    private fun ownFile(dir: java.io.File, id: Long, url: String?): java.io.File? {
+        if (url == null || !url.startsWith("file://")) return null
+        val f = java.io.File(url.substringBefore('?').removePrefix("file://"))
+        return f.takeIf { it.parentFile?.absolutePath == dir.absolutePath && coverNames(id).matches(it.name) }
+    }
+
+    override suspend fun cover(localId: Long): LocalCover? = io {
+        val p = database.playlistDao().getById(localId)?.takeIf { it.isActive } ?: return@io null
+        coverOf(localId, p.artUrl)
+    }
+
+    private fun coverOf(id: Long, url: String?): LocalCover {
+        if (url.isNullOrBlank()) return LocalCover.None
+        coverCache[id]?.takeIf { it.first == url }?.let { return it.second }
+        val v = readCover(id, url)
+        if (coverCache.size >= CACHE_MAX) coverCache.clear()
+        coverCache[id] = url to v
+        return v
+    }
+
+    /** Only this phone's own cover file counts (a service's picture is [LocalCover.Other]); a file that can't be read counts as one too. */
+    private fun readCover(id: Long, url: String): LocalCover {
+        val dir = coverDir ?: return LocalCover.Other
+        val file = ownFile(dir, id, url) ?: return LocalCover.Other
+        val bytes = try {
+            file.takeIf { it.isFile && it.length() <= MirrorCovers.MAX_COVER_BYTES }?.readBytes()
+        } catch (e: java.io.IOException) {
+            null
+        } ?: return LocalCover.Other
+        val size = MirrorCovers.jpegSize(bytes) ?: return LocalCover.Other
+        return LocalCover.Jpeg(Base64Url.encode(SyncCrypto.sha256(bytes)), size.w, size.h, bytes.size)
+    }
+
+    override suspend fun coverBytes(localId: Long): ByteArray? = io {
+        val dir = coverDir ?: return@io null
+        val url = database.playlistDao().getById(localId)?.artUrl
+        val file = ownFile(dir, localId, url) ?: return@io null
+        try {
+            file.takeIf { it.isFile && it.length() <= MirrorCovers.MAX_COVER_BYTES }?.readBytes()
+        } catch (e: java.io.IOException) {
+            null
+        }
+    }
+
+    /**
+     * Writes the cover to a file of its own (never over the one the picker writes in place, nor one a run is reading), then swaps
+     * `art_url` to it in one transaction only if the playlist's cover is still [expect], what the run decided on. Otherwise the new
+     * file is dropped and false answered: the next run decides again.
+     */
+    override suspend fun setCover(localId: Long, jpeg: ByteArray?, expect: LocalCover): Boolean = io {
+        val dir = coverDir ?: return@io false
+        val playlists = database.playlistDao()
+        var staged: java.io.File? = null
+        if (jpeg != null) {
+            dir.mkdirs()
+            val name = com.stash.core.data.db.PlaylistCoverFiles.uniqueName(localId)
+            val file = java.io.File(dir, name)
+            val tmp = java.io.File(dir, "$name.tmp")
+            try {
+                // Flushed to disk before the rename: a power cut leaves the old file or the whole new one, never half of it.
+                java.io.FileOutputStream(tmp).use { out ->
+                    out.write(jpeg)
+                    out.fd.sync()
+                }
+                java.nio.file.Files.move(tmp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } catch (e: Exception) {
+                runCatching { tmp.delete() }
+                runCatching { file.delete() }
+                throw e
+            }
+            staged = file
+        }
+        val newFile = staged
+        var replaced: java.io.File? = null
+        val done = try {
+            database.withTransaction {
+                val p = playlists.getById(localId)?.takeIf { it.isActive } ?: return@withTransaction false
+                if (coverOf(localId, p.artUrl) != expect) return@withTransaction false
+                val old = ownFile(dir, localId, p.artUrl)
+                if (newFile != null) {
+                    playlists.updateArtUrl(localId, "file://${newFile.absolutePath}?v=${now()}")
+                    replaced = old
+                } else if (old != null) {
+                    // Only a cover of this phone's own making goes: a service's picture stays whatever the space says.
+                    playlists.updateArtUrl(localId, null)
+                    replaced = old
+                }
+                true
+            }
+        } catch (e: Exception) {
+            runCatching { staged?.delete() }
+            throw e
+        }
+        if (!done) runCatching { staged?.delete() }
+        else replaced?.let { runCatching { it.delete() } } // nobody names the old file now
+        coverCache.remove(localId)
+        done
     }
 
     private suspend fun <T> io(block: suspend () -> T): T = withContext(Dispatchers.IO) { block() }
@@ -256,12 +436,46 @@ class RoomMirrorLibrary internal constructor(
         /** A playlist made from the mirror (spec §4.3); Library shows every `custom_%` playlist. */
         const val SOURCE_PREFIX = "custom_sync_"
 
+        /** Under `filesDir`: where the cover picker keeps a playlist's cover (`PlaylistImageHelper`). */
+        const val COVER_DIR = "playlist_covers"
+
+        private const val CACHE_MAX = 2_000
+
         /** Service-synced playlists mirror phone → web only and are read-only on the web (spec §2.4). */
         fun isSynced(p: PlaylistEntity): Boolean =
             (p.source == MusicSource.SPOTIFY || p.source == MusicSource.YOUTUBE || p.source == MusicSource.SOUNDCLOUD) &&
                 !p.sourceId.startsWith("custom_") && !p.sourceId.startsWith("share:")
 
         fun nameOf(name: String) = name.trim().ifEmpty { "Playlist" }.let { com.stash.core.data.weblink.merge.FirstMerge.cutUnits(it, MirrorWire.NAME_MAX) }
+
+        /**
+         * The rows a version from elsewhere names ([tracks]: this library's rows, in its order) with the rows here the mirror
+         * doesn't carry kept ([rows]: the playlist now, in the order shown, each row and whether the mirror carries it). Each
+         * kept row goes right after the row it followed when that row is still in, else after the nearest one before it that
+         * is, else first. A row the version names itself goes where the version puts it. No row twice (one per song here).
+         */
+        internal fun keepHeld(tracks: List<Long>, rows: List<Pair<Long, Boolean>>): List<Long> {
+            if (rows.all { it.second }) return tracks
+            val firstAt = HashMap<Long, Int>()
+            tracks.forEachIndexed { i, t -> firstAt.putIfAbsent(t, i) }
+            // after[0]: first; after[i + 1]: right after tracks[i].
+            val after = List(tracks.size + 1) { ArrayList<Long>() }
+            var slot = 0
+            for ((t, carried) in rows) {
+                val at = firstAt[t]
+                when {
+                    at != null -> slot = at + 1
+                    !carried -> after[slot] += t
+                }
+            }
+            val out = ArrayList<Long>(tracks.size + rows.size)
+            out += after[0]
+            tracks.forEachIndexed { i, t ->
+                out += t
+                out += after[i + 1]
+            }
+            return out
+        }
 
         /**
          * A library row as a wire song, by the one rule the handoff and a browser playing this phone's queue use too

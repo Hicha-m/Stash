@@ -64,6 +64,23 @@ interface MirrorDao {
     )
     suspend fun likes(): List<LikedRow>
 
+    /**
+     * The services whose Liked Songs list this phone syncs (sync-v1 §7.1 rule 7, `owns`): one row per Spotify, YouTube Music or
+     * SoundCloud Liked Songs playlist here, as `spotify`, `youtube`, `soundcloud` (another source is left out). The same lists, read
+     * the same way, as [likes] and [WebLibraryExportDao.likePlaces] read: a list here, active or not, is one this phone speaks for.
+     */
+    @Query(
+        """
+        SELECT DISTINCT CASE
+            WHEN p.source = 'SPOTIFY' THEN 'spotify'
+            WHEN p.source = 'YOUTUBE' THEN 'youtube'
+            ELSE 'soundcloud'
+        END AS place
+        FROM playlists p WHERE p.type = 'LIKED_SONGS' AND p.source IN ('SPOTIFY', 'YOUTUBE', 'SOUNDCLOUD')
+        """,
+    )
+    suspend fun likeServices(): List<String>
+
     /** This phone's own plays (never one from another device) that started at or after [since], newest first. */
     @Query(
         """
@@ -148,12 +165,22 @@ interface MirrorDao {
     @Query("SELECT id FROM tracks WHERE id IN (:ids)")
     suspend fun existingTracks(ids: List<Long>): List<Long>
 
-    /** A playlist's songs in order (removed ones left out). */
+    /**
+     * A playlist's songs in the order the screen shows them (removed ones left out): the listener's own order (Edit order,
+     * [PlaylistOrderDao]) when the playlist has one, else `position`, as [PlaylistOrderDao.memberIdsInOrder] orders a playlist
+     * that isn't a daily mix. A move in Edit order is a change the mirror sends.
+     */
     @Query(
         """
         SELECT $COLUMNS FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
+        JOIN playlists p ON p.id = pt.playlist_id
+        LEFT JOIN playlist_order o ON o.playlist_id = pt.playlist_id AND NOT """ + SAVED_ALBUM + """
+        LEFT JOIN playlist_order_entries e ON e.playlist_id = pt.playlist_id AND e.track_id = pt.track_id
         WHERE pt.playlist_id = :playlistId AND pt.removed_at IS NULL
-        ORDER BY pt.position ASC, pt.added_at ASC, t.id ASC
+        ORDER BY
+            CASE WHEN o.playlist_id IS NOT NULL THEN e.rank IS NULL END ASC,
+            CASE WHEN o.playlist_id IS NOT NULL THEN e.rank END ASC,
+            pt.position ASC, pt.added_at ASC, t.id ASC
         LIMIT :limit
         """,
     )
@@ -166,12 +193,34 @@ interface MirrorDao {
     @Query("DELETE FROM playlist_tracks WHERE playlist_id = :playlistId")
     suspend fun clearPlaylist(playlistId: Long)
 
+    /**
+     * Unlinked or signed out ([com.stash.core.data.weblink.mirror.RoomMirrorLibrary.forget]): every playlist the mirror made
+     * (`custom_sync_<mirror id>`) becomes this phone's own, keyed `custom_<random>` like a playlist made here. A key left behind
+     * let the next sign-in's arrival of that mirror id take the row over after the first merge had kept it as a playlist of its
+     * own (A4 three-way proof: two mirror ids on one row, the phone's extra song overwritten everywhere). Source ids are unique:
+     * 16 random bytes make each key new.
+     */
+    @Query(
+        "UPDATE playlists SET source_id = 'custom_' || lower(hex(randomblob(16))) " +
+            "WHERE substr(source_id, 1, 12) = 'custom_sync_'",
+    )
+    suspend fun releaseMirrored(): Int
+
     // ------------------------------------------------------------------------------------- the change signal's cheap digests
 
-    /** Likes: how many and the newest like time (a like or an unlike moves one of them). */
+    /**
+     * Likes: how many and the newest like time (a like or an unlike moves one of them), and where they are liked (sync-v1 §7.1,
+     * `likedOn`): how many are Stash likes, and the songs on each Liked Songs list. A heart taken off a song still on Spotify, or a
+     * hearted song a Spotify sync adds to its list, changes no like but changes what the mirror sends.
+     */
     @Query(
         """
-        SELECT COUNT(*) || ':' || COALESCE(SUM(t.id), 0) || ':' || COALESCE(MAX(t.stash_liked_at), 0) FROM tracks t
+        SELECT COUNT(*) || ':' || COALESCE(SUM(t.id), 0) || ':' || COALESCE(MAX(t.stash_liked_at), 0) || ':' || COUNT(t.stash_liked_at)
+          || ':' || (
+            SELECT COUNT(*) || '/' || COALESCE(SUM(pt.track_id), 0) FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
+            WHERE pt.removed_at IS NULL AND p.type IN ('LIKED_SONGS', 'STASH_LIKED')
+          )
+        FROM tracks t
         WHERE t.stash_liked_at IS NOT NULL OR EXISTS (
             SELECT 1 FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
             WHERE pt.track_id = t.id AND pt.removed_at IS NULL AND p.type IN ('LIKED_SONGS', 'STASH_LIKED')
@@ -184,13 +233,22 @@ interface MirrorDao {
     @Query("SELECT COALESCE(MAX(id), 0) FROM listening_events WHERE origin_device IS NULL")
     suspend fun playsDigest(): Long
 
-    /** Playlists [ids]: names, songs and order. */
+    /**
+     * Playlists [ids]: names, songs and order, the listener's own order (Edit order) too, and the cover the listener set (a file
+     * of this phone's own: a service's picture changing is not a change to send, sync-v1 §12). A rank is folded modulo a prime so the
+     * sum can't overflow; a move that changes no folded rank (its new rank a multiple of that prime away) waits for the next run.
+     */
     @Query(
         """
         SELECT COALESCE(GROUP_CONCAT(d, ';'), '') FROM (
             SELECT p.id || ':' || p.name || ':' || p.is_active || ':' || (
                 SELECT COUNT(*) || '/' || COALESCE(SUM(pt.track_id * (pt.position + 1)), 0) FROM playlist_tracks pt
                 WHERE pt.playlist_id = p.id AND pt.removed_at IS NULL
+            ) || ':' || (
+                SELECT COUNT(*) || '/' || COALESCE(SUM(e.track_id * (e.rank % 1000003)), 0) FROM playlist_order_entries e
+                WHERE e.playlist_id = p.id
+            ) || ':' || (
+                CASE WHEN p.art_url LIKE 'file:%' THEN p.art_url ELSE '' END
             ) AS d FROM playlists p WHERE p.id IN (:ids) ORDER BY p.id
         )
         """,

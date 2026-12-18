@@ -80,9 +80,18 @@ class AddonRefs @Inject constructor(
     /**
      * The add-on's own item for a song: [remoteId] is what `/stream` takes. [durationMs]: the
      * item's own length, when this lookup made the match and the item states one (a ref read back
-     * from the table has none: there is no column for it).
+     * from the table has none: there is no column for it). [catalog]: what the add-on says the
+     * item is (its title, artist, album when this lookup made the match, cover), only from an
+     * add-on whose cover is used too ([keepsArtwork]); null from one Stash doesn't vouch for.
      */
-    data class Ref(val remoteId: String, val artwork: String?, val isrc: String?, val confidence: Float, val durationMs: Long? = null) {
+    data class Ref(
+        val remoteId: String,
+        val artwork: String?,
+        val isrc: String?,
+        val confidence: Float,
+        val durationMs: Long? = null,
+        val catalog: com.stash.core.model.CatalogDetails? = null,
+    ) {
         override fun toString(): String = "Ref(confidence=$confidence)"
     }
 
@@ -121,7 +130,8 @@ class AddonRefs @Inject constructor(
                 if (missFresh(row, pass, now)) return Found.Miss
                 Log.i(TAG, "ref hit ${addon.id}")
                 // A row kept before cover art stopped being taken from such add-ons may still hold one.
-                return Found.Hit(Ref(row.remoteId!!, row.artwork.takeIf { keepsArtwork(addon) }, null, row.confidence))
+                val art = row.artwork.takeIf { keepsArtwork(addon) }
+                return Found.Hit(Ref(row.remoteId!!, art, null, row.confidence, catalog = catalogOf(addon, row.title, row.artist, null, art)))
             }
             // No match at all (a search found none): every pass, for 14 days.
             if (row.remoteId == null && row.resolvedAt > 0 && now - row.resolvedAt < TidalClient.MISS_TTL_MS) return Found.Miss
@@ -224,7 +234,9 @@ class AddonRefs @Inject constructor(
                         // and the lossy stamp would close that for 14 days (review-882 J5).
                         val unlabelled = pass == Pass.LOSSY && addon.dialect == AddonDialect.ECLIPSE &&
                             f.held?.info?.let(AddonEclipse::tierIsDefault) == true
-                        if (!unlabelled) stampMiss(rid, key, pass)
+                        // A Mornye extension that has the song but not at this setting's quality (a CD play, a hi-res-only
+                        // extension) does not lack the song: a miss means "doesn't have it", so none is stamped for it.
+                        if (!unlabelled && addon.dialect != AddonDialect.MORNYE) stampMiss(rid, key, pass)
                         if (pass == Pass.LOSSLESS) f.held?.let { held.put(rid, key, it.info, ref, nowMs()) }
                         Streamed.Miss
                     }
@@ -441,7 +453,10 @@ class AddonRefs @Inject constructor(
                 ),
             )
         }
-        return Ref(item.id, art, item.isrc, confidence, item.durationMs?.takeIf { it > 0 })
+        return Ref(
+            item.id, art, item.isrc, confidence, item.durationMs?.takeIf { it > 0 },
+            catalog = catalogOf(addon, item.title, item.artist, item.album, art),
+        )
     }
 
     /**
@@ -471,6 +486,23 @@ class AddonRefs @Inject constructor(
         )
 
     // ---------------------------------------------------------------------------------------------- stamps
+
+    /**
+     * A keep from a Mornye extension that came to nothing about the song ([failure] is the extension's answer, filed as
+     * `not_found` or `quality_unavailable`): the match is dropped, and the lossless pass is stamped a miss for 14 days, as a
+     * play's refusal is by [stream], so a retry sweep does not ask the same extension for the same song again and again.
+     * Any other failure (a busy slot, a move that failed, a network error) says nothing of the song: nothing is done.
+     */
+    suspend fun keepFailed(addon: InstalledAddon, query: TrackQuery, failure: AddonFailure) {
+        val refused = failure as? AddonFailure.Refused ?: return
+        if (refused.code != ErrorCode.NOT_FOUND && refused.code != ErrorCode.QUALITY_UNAVAILABLE) return
+        val key = TidalClient.cacheKey(query)
+        val rid = rowId(addon.id)
+        Log.d(TAG, "keep failed ${addon.id}: ${refused.code.name.lowercase()}")
+        val stamps = read(rid, key)
+        write(rid) { refs.delete(rid, key) }
+        stampMiss(rid, key, Pass.LOSSLESS, AddonRefEntity(rid, key, remoteId = null, resolvedAt = 0L, losslessMissAt = stamps?.losslessMissAt, aacMissAt = stamps?.aacMissAt))
+    }
 
     /** A pass's miss: `lossless_miss_at` for the lossless pass, `aac_miss_at` (the lossy stamp) for the lossy one. */
     private suspend fun stampMiss(addonId: String, key: String, pass: Pass, current: AddonRefEntity? = null) {
@@ -567,10 +599,22 @@ class AddonRefs @Inject constructor(
         fun keepsArtwork(addon: InstalledAddon): Boolean = addon.trust != Trust.UNOFFICIAL
 
         /**
+         * What [addon] says its item is, for showing while that item plays and for a downloaded
+         * file's tags: under the cover's own rule ([keepsArtwork]), so an add-on Stash doesn't
+         * vouch for names nothing on screen and in no file. Null too when it gave no title.
+         */
+        fun catalogOf(
+            addon: InstalledAddon, title: String?, artist: String?, album: String?, artwork: String?,
+        ): com.stash.core.model.CatalogDetails? =
+            if (keepsArtwork(addon)) com.stash.core.model.CatalogDetails.of(title, artist, album, artwork) else null
+
+        /**
          * Whether a lookup for [addon] may match by search (review-882 J3): always for a play; for
          * a download only when Stash vouches for the add-on (a default of the signed config).
          */
-        fun matchesBySearch(addon: InstalledAddon, download: Boolean): Boolean = !download || !addon.userAdded
+        fun matchesBySearch(addon: InstalledAddon, download: Boolean): Boolean =
+            // A Mornye extension has no /resolve: its songs are matched by search, whoever installed it.
+            addon.dialect == com.stash.core.addons.AddonDialect.MORNYE || !download || !addon.userAdded
 
         /** `/resolve` answers the exact recording or nothing (SPEC.md 4.3): as sure as a matched search. */
         const val RESOLVE_CONFIDENCE = 0.9f

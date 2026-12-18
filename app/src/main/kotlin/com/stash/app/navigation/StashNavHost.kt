@@ -1,5 +1,11 @@
 package com.stash.app.navigation
 
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -11,10 +17,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.stash.core.ui.components.LocalBottomChromeInset
+import com.stash.core.ui.theme.StashMotion
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -54,7 +62,6 @@ import com.stash.feature.search.MoodScreen
 import com.stash.feature.search.SearchScreen
 import com.stash.feature.settings.BlockedSongsScreen
 import com.stash.feature.settings.SettingsHubScreen
-import com.stash.feature.settings.equalizer.EqualizerScreen
 import com.stash.feature.settings.libraryhealth.LibraryHealthScreen
 import com.stash.feature.sync.FailedDownloadsScreen
 import com.stash.feature.sync.DownloadManagementScreen
@@ -130,6 +137,15 @@ private fun NavHostController.openSettingsPage(route: Any) {
     navigate(route)
 }
 
+/** Both ends of the move are bottom-bar tabs: a tab switch, not a page opening. */
+private fun AnimatedContentTransitionScope<NavBackStackEntry>.isTabSwitch(): Boolean {
+    fun NavBackStackEntry.isTab() = TopLevelDestination.entries.any { destination.hasRoute(it.route::class) }
+    return initialState.isTab() && targetState.isTab()
+}
+
+private fun AnimatedContentTransitionScope<NavBackStackEntry>.navMs(): Int =
+    if (isTabSwitch()) StashMotion.TAB_SWITCH_MS else StashMotion.PUSH_POP_MS
+
 @Composable
 private fun StashNavGraph(
     navController: NavHostController,
@@ -143,10 +159,21 @@ private fun StashNavGraph(
     val playerSheet = LocalPlayerSheet.current
     // Sessions: the app's one Go live (GoLiveHost, in the scaffold).
     val goLive = com.stash.feature.nowplaying.session.LocalGoLive.current
+    // The Sound sheet (the equalizer), over whatever is showing: Settings' Equalizer rows open it in place.
+    val openSound = com.stash.core.ui.components.LocalOpenSound.current
     NavHost(
         navController = navController,
         startDestination = startDestination,
         modifier = modifier,
+        // Navigation's own default is a 700 ms fade of both screens, which dips dark halfway (two half-faded
+        // opaque screens over the black window). Ours: the screen coming on top fades in over the one under it,
+        // which stays solid, so there is no dip; a tab switch is the quickest, a page pushed or popped inside
+        // a tab a little longer. The pop pair is what Back and predictive Back play. Lengths live in
+        // StashMotion; "Remove animations" makes them 0.
+        enterTransition = { fadeIn(tween(navMs())) },
+        exitTransition = { ExitTransition.None },
+        popEnterTransition = { EnterTransition.None },
+        popExitTransition = { fadeOut(tween(navMs())) },
     ) {
         composable<HomeRoute> { homeEntry ->
             HomeScreen(
@@ -206,6 +233,7 @@ private fun StashNavGraph(
                 onNavigateToMixBuilder = { recipeId ->
                     navController.navigate(MixBuilderRoute(recipeId))
                 },
+                onOpenOpus = { playlistId -> navController.navigate(MadeForYouRoute(playlistId ?: 0)) },
                 onSeeAllMixes = { rail ->
                     navController.navigate(MixBrowseRoute(rail.name))
                 },
@@ -231,6 +259,8 @@ private fun StashNavGraph(
                     // A double tap opens one story, not two (the second's cleanup would end the first's music).
                     navController.navigate(RecapRoute(kind, year, month)) { launchSingleTop = true }
                 },
+                        // The card that plays now: a tap opens Now Playing rather than starting it over.
+                        onOpenNowPlaying = { playerSheet?.expand() },
                     )
                 },
                 yourRecordSection = {
@@ -291,7 +321,15 @@ private fun StashNavGraph(
         }
         composable<MixBuilderRoute> {
             AboveChrome {
-                MixBuilderScreen(onBack = { navController.popBackStack() })
+                MixBuilderScreen(onBack = { navController.popBackStack() }, onMadeForYou = { navController.navigate(MadeForYouRoute()) })
+            }
+        }
+        composable<MadeForYouRoute> {
+            AboveChrome {
+                com.stash.feature.library.madeforyou.MadeForYouScreen(
+                    onBack = { navController.popBackStack() },
+                    onOpenHome = { navController.popBackStack(HomeRoute, inclusive = false) },
+                )
             }
         }
         composable<LibraryRoute> {
@@ -299,27 +337,16 @@ private fun StashNavGraph(
                 onNavigateToPlaylist = { playlistId ->
                     navController.navigate(PlaylistDetailRoute(playlistId))
                 },
+                onOpenMadeForYou = { playlistId -> navController.navigate(MadeForYouRoute(playlistId)) },
                 onNavigateToArtist = { artistName ->
                     navController.navigate(ArtistDetailRoute(artistName))
-                },
-                onNavigateToRemoteAlbum = { albumId, name, artUrl, artistName ->
-                    navController.navigate(
-                        SearchAlbumRoute(
-                            browseId = albumId,
-                            title = name,
-                            artist = artistName,
-                            thumbnailUrl = artUrl,
-                            year = null,
-                            source = com.stash.data.ytmusic.model.AlbumSource.YOUTUBE,
-                        ),
-                    )
                 },
                 onSelectionModeChanged = onSelectionModeChanged,
                 // The empty library's buttons: real tab switches (Back and the tab bar behave
                 // as if tapped), and Accounts the way Sync's Re-authenticate opens it.
                 onNavigateToSync = { onNavigateToTab(TopLevelDestination.SYNC) },
                 onNavigateToSearch = { onNavigateToTab(TopLevelDestination.SEARCH) },
-                onOpenLink = { navController.navigate(LinkImportRoute(it)) },
+                onOpenLink = { navController.openMusicLink(it) },
                 onOpenPlaylistFile = { navController.navigate(PlaylistFileRoute(it)) },
                 onNavigateToAccounts = {
                     navController.navigate(SettingsRoute) {
@@ -333,7 +360,7 @@ private fun StashNavGraph(
         }
         composable<SearchRoute> { searchEntry ->
             SearchScreen(
-                onOpenLink = { navController.navigate(LinkImportRoute(it)) },
+                onOpenLink = { navController.openMusicLink(it) },
                 // Only from Search itself: two quick taps on two tiles open one page
                 onOpenMood = { tile ->
                     if (navController.currentBackStackEntry === searchEntry) navController.navigate(MoodRoute(tile.title, tile.params))
@@ -350,6 +377,8 @@ private fun StashNavGraph(
                             thumbnailUrl = album.thumbnailUrl,
                             year = album.year,
                             source = album.source,
+                            // A Qobuz album from the Albums row: #481's YouTube Music copy needs its length.
+                            qobuzTrackCount = album.trackCount,
                         ),
                     )
                 },
@@ -432,9 +461,10 @@ private fun StashNavGraph(
                     navController.navigate(SettingsAppearanceRoute)
                     navController.navigate(SettingsHomeLayoutRoute)
                 },
+                // Through Audio & Quality, where its row is, the Sound sheet over it.
                 onOpenEqualizer = {
                     navController.navigate(SettingsAudioQualityRoute)
-                    navController.navigate(EqualizerRoute)
+                    openSound?.invoke() ?: navController.navigate(EqualizerRoute)
                 },
                 onOpenAddons = { navController.navigate(SettingsAddonsRoute) },
                 // Through Library & Storage, where its row is, so Back from a search hit lands there.
@@ -464,7 +494,7 @@ private fun StashNavGraph(
                 androidx.hilt.navigation.compose.hiltViewModel(settingsEntry)
             com.stash.feature.settings.SettingsAudioQualityScreen(
                 onBack = { navController.popBackStack() },
-                onNavigateToEqualizer = { navController.navigate(EqualizerRoute) },
+                onNavigateToEqualizer = { openSound?.invoke() ?: navController.navigate(EqualizerRoute) },
                 onNavigateToLosslessSources = { navController.navigate(SettingsLosslessSourcesRoute) },
                 viewModel = viewModel,
             )
@@ -487,6 +517,16 @@ private fun StashNavGraph(
                 onAddFromLink = { link -> navController.navigate(SettingsAddonAddRoute(link = link)) },
                 // Your Qobuz account's row: its sign-in is on Lossless sources, which reads Settings' view model.
                 onOpenLosslessSources = { navController.openSettingsPage(SettingsLosslessSourcesRoute) },
+                onOpenExtensions = { key -> navController.navigate(SettingsMornyeRoute(key)) },
+                // A verification page takes the whole screen: the same hide as a multi-select.
+                onFullScreen = onSelectionModeChanged,
+            )
+        }
+        composable<SettingsMornyeRoute> { backStackEntry ->
+            com.stash.feature.settings.addons.MornyeExtensionsScreen(
+                onBack = { navController.popBackStack() },
+                openKey = backStackEntry.toRoute<SettingsMornyeRoute>().key,
+                onFullScreen = onSelectionModeChanged,
             )
         }
         composable<SettingsAddonRoute> { backStackEntry ->
@@ -494,6 +534,7 @@ private fun StashNavGraph(
                 addonKey = backStackEntry.toRoute<SettingsAddonRoute>().key,
                 onBack = { navController.popBackStack() },
                 onReplaceLink = { entryKey -> navController.navigate(SettingsAddonAddRoute(replace = entryKey)) },
+                onOpenExtension = { key -> navController.navigate(SettingsMornyeRoute(key)) },
             )
         }
         composable<SettingsAddonAddRoute> { backStackEntry ->
@@ -563,8 +604,24 @@ private fun StashNavGraph(
                     onBack = { navController.popBackStack() },
                     onOpenCloud = { navController.openSettingsPage(SettingsAccountsRoute(cloud = true)) },
                     onBackupShortcut = { navController.openSettingsPage(SettingsLibraryStorageRoute(backup = it.name)) },
+                    // Stash accounts: only while the build flag is on (debug). Off, the page has no way into the flow.
+                    onOpenAccount = if (com.stash.app.BuildConfig.ACCOUNTS_ENABLED) {
+                        { start -> navController.navigate(AccountRoute(start)) { launchSingleTop = true } }
+                    } else {
+                        null
+                    },
                 )
             }
+        }
+        // The account flow, full screen (the scaffold hides its chrome for this route). With the flag off nothing
+        // navigates here, and the screen closes itself if something ever did.
+        composable<AccountRoute> { entry ->
+            val leave = { if (navController.currentBackStackEntry === entry) navController.popBackStack() }
+            com.stash.feature.settings.account.AccountFlowScreen(
+                onClose = { leave() },
+                // Back to Your Stash, which is right below (the flow is only ever opened from it).
+                onSeeYourStash = { leave() },
+            )
         }
         composable<SettingsAppearanceRoute> { backStackEntry ->
             val settingsEntry = remember(backStackEntry) { navController.getBackStackEntry(SettingsRoute) }
@@ -596,11 +653,11 @@ private fun StashNavGraph(
             )
         }
 
+        // The Equalizer is the Sound sheet now: a link to its old screen opens the sheet over the screen it came from.
         composable<EqualizerRoute> {
-            AboveChrome {
-                EqualizerScreen(
-                    onNavigateBack = { navController.popBackStack() },
-                )
+            LaunchedEffect(Unit) {
+                navController.popBackStack()
+                openSound?.invoke()
             }
         }
 

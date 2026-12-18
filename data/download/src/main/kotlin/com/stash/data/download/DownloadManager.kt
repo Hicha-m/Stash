@@ -15,8 +15,11 @@ import com.stash.core.model.MusicSource
 import com.stash.core.model.Track
 import com.stash.core.model.YouTubeVideoId
 import com.stash.data.download.files.AlbumArtCache
+import com.stash.data.download.files.CatalogFileTags
 import com.stash.data.download.files.FileOrganizer
 import com.stash.data.download.files.MetadataEmbedder
+import com.stash.data.download.files.withArtFallback
+import com.stash.data.download.files.youTubeCoverFor
 import com.stash.data.download.lossless.forLibrarySource
 import com.stash.data.download.lyrics.LyricsFetchTrigger
 import com.stash.data.download.jiosaavn.JioSaavnResolver
@@ -194,6 +197,8 @@ class DownloadManager @Inject constructor(
     /** The downloads that run at once, shared with every worker that claims a queue row first. */
     private val downloadSlots: com.stash.core.data.sync.DownloadSlots = com.stash.core.data.sync.DownloadSlots(),
     private val soundCloudDownloads: SoundCloudDownloads? = null,
+    /** Keeps the cover a download embeds as the song's cover on the phone, with its file. */
+    private val downloadedArt: com.stash.data.download.files.DownloadedArtRecorder? = null,
 ) {
 
     // The extra buffer keeps intermediate tryEmit()s from being dropped whenever the
@@ -545,8 +550,12 @@ class DownloadManager @Inject constructor(
         // and for the album's other songs. The success path awaits the
         // deferred at the metadata embed, by which time it usually finished
         // during the download.
+        //
+        // A row with no cover address takes the video's own thumbnail: the file
+        // and the cover kept on the phone are never left without one.
+        val artTrack = effectiveTrack.withArtFallback(youTubeCoverFor(youtubeUrl))
         val artDeferred = artworkScope.async {
-            runCatching { albumArtCache.resolveArt(effectiveTrack) }
+            runCatching { albumArtCache.resolveArt(artTrack) }
                 .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
                 .getOrNull()
         }
@@ -628,6 +637,8 @@ class DownloadManager @Inject constructor(
         // took it (commitDownload deletes it then). File.delete doesn't
         // suspend, so it runs even when the coroutine is cancelled.
         var committedFile = false
+        var art: File? = null
+        var tagged = false
         val committed = try {
             // Embed clean Stash-side tags + cover art into the file before
             // commit. yt-dlp's --embed-metadata leaves YouTube-flavoured tags
@@ -635,8 +646,9 @@ class DownloadManager @Inject constructor(
             // Spotify/YT-Music identity already on the Track row. Failure is
             // non-fatal: the file remains playable and yt-dlp's fallback tags
             // stay in place. A cancel is not a failure: it propagates.
-            val art = artDeferred.await()
+            art = artDeferred.await()
             runCatching { metadataEmbedder.embedMetadata(downloadedFile, effectiveTrack, art) }
+                .onSuccess { tagged = true }
                 .onFailure {
                     if (it is kotlinx.coroutines.CancellationException) throw it
                     Log.w(TAG, "metadata embed failed for ${track.id}: ${it.message}")
@@ -665,14 +677,31 @@ class DownloadManager @Inject constructor(
         // records the new file (TrackFileReplacement), for every source.
 
         Log.i(TAG, "Downloaded: ${effectiveTrack.artist} - ${effectiveTrack.title} → ${committed.filePath}")
-        runCatching { trackDao.setMetadataEmbeddedAt(track.id, System.currentTimeMillis()) }
-            .onFailure { Log.w(TAG, "setMetadataEmbeddedAt failed for ${track.id}: ${it.message}") }
+        downloadedArt?.keepFor(track.id, art)
+        stampTaggedIf(tagged, track.id)
         // v0.9.36 lyrics integration: fire the post-download lyrics fetch
         // on the same success boundary as the metadata stamp so any track
         // that survives to a stamped state also gets a lyrics-fetch attempt.
         lyricsFetchTrigger.enqueueFor(track.id)
         emitProgress(track.id, 1f, DownloadStatus.COMPLETED)
         return TrackDownloadResult.Success(committed.filePath)
+    }
+
+    /**
+     * Marks [trackId]'s file tagged (`metadata_embedded_at`), only when its tag pass succeeded. A file
+     * whose pass failed is left unmarked, so the background re-tag (MetadataBackfillWorker) tries it
+     * again; that pass runs once per app version and marks a second failure for good, so it can't loop.
+     */
+    private suspend fun stampTaggedIf(tagged: Boolean, trackId: Long) {
+        if (!tagged) {
+            Log.w(TAG, "track $trackId: its tag pass failed; left for the background re-tag")
+            return
+        }
+        runCatching { trackDao.setMetadataEmbeddedAt(trackId, System.currentTimeMillis()) }
+            .onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "setMetadataEmbeddedAt failed for $trackId: ${it.message}")
+            }
     }
 
     /**
@@ -861,8 +890,11 @@ class DownloadManager @Inject constructor(
         return when (
             val finalized = trackFinalizer.finalizeFile(
                 sourceFile = fetched,
-                track = effectiveTrack,
+                // A row with no cover address takes the source's own cover for the file.
+                track = effectiveTrack.withArtFallback(match.coverArtUrl),
                 format = match.format,
+                // Tidal's AAC comes with Tidal's own details (JioSaavn gives none): its tags and cover.
+                catalog = CatalogFileTags.of(match.sourceId, match.catalog),
             )
         ) {
             is TrackFinalizer.FinalizeResult.Success -> {
@@ -887,8 +919,8 @@ class DownloadManager @Inject constructor(
                     trackId = track.id,
                     file = File(finalized.committed.filePath),
                 )
-                runCatching { trackDao.setMetadataEmbeddedAt(track.id, System.currentTimeMillis()) }
-                    .onFailure { Log.w(TAG, "setMetadataEmbeddedAt failed for ${track.id}: ${it.message}") }
+                downloadedArt?.record(track.id, finalized.keptArtPath)
+                stampTaggedIf(finalized.tagged, track.id)
                 lyricsFetchTrigger.enqueueFor(track.id)
                 emitProgress(track.id, 1f, DownloadStatus.COMPLETED)
                 TrackDownloadResult.Success(finalized.committed.filePath)
@@ -917,9 +949,16 @@ class DownloadManager @Inject constructor(
         // source's preview-stub and record it degraded, after which the
         // registry skips it — so we re-resolve to reach the next lossless
         // source. Capped so a pathologically-degrading set can't spin.
+        // Sources whose keep failed in this call (a Mornye extension that could not give the song, or had no free slot):
+        // left out of the next attempt, so the next source is tried instead of the same keep again.
+        val keepFailedSources = mutableSetOf<String>()
         repeat(MAX_LOSSLESS_FAILOVER_ATTEMPTS) {
         // The retry sweep may have found it a moment ago: take that answer, don't ask again.
-        val match: SourceResult = handoff.take(track.id, ResolvedSourceHandoff.Kind.LOSSLESS) ?: runCatching { losslessRegistry.resolve(query) }
+        val match: SourceResult = handoff.take(track.id, ResolvedSourceHandoff.Kind.LOSSLESS) ?: runCatching {
+            kotlinx.coroutines.withContext(com.stash.data.download.lossless.SkipLosslessSources(keepFailedSources.toSet())) {
+                losslessRegistry.resolve(query)
+            }
+        }
             .onFailure { e ->
                 // A stop lands here more than anywhere (the resolve is the long network
                 // wait). Swallowing it ran the lossy fallbacks for a cancelled download.
@@ -969,6 +1008,14 @@ class DownloadManager @Inject constructor(
             // network: asking again asks for the same refusal) and for one that outlasted its
             // time limit (round 2, F7 and F2).
             // A preview answer (its DASH manifest is a clip of the song) is the same: not the song.
+            if (e is LosslessUrlDownloader.MornyeKeepFailed) {
+                // Nobody's fault to record: the next source is tried (this one is left out of the next attempt). A keep that
+                // ran past its time limit lands here too, and is deliberately NOT recordDegraded like TookTooLongException: its
+                // time was spent in the engine (a queue, extension work, a copy), which says little of the extension's files,
+                // and a 14-day cool-down for one slow song would turn the next lossless syncs lossy.
+                keepFailedSources += match.sourceId
+                return@repeat
+            }
             if (e is LosslessUrlDownloader.NotTheStatedFormatException || e is LosslessUrlDownloader.PreviewException) {
                 // Settings › Add-ons says this one: "Sent a file that wasn't what it said".
                 losslessHealthGate.recordWrongFile(match.sourceId)
@@ -1017,10 +1064,23 @@ class DownloadManager @Inject constructor(
         // TrackFinalizer is stateless w.r.t. DB — all DB writes remain here
         // so the full domain Track (spotifyUri, isrc, album, explicit, etc.)
         // is preserved without being funnelled through a thinner data class.
+        // A song kept from a Mornye extension: the library records what the engine says the file is, not the guess.
+        val keptFormat = match.mornyeKeep?.kept?.get()?.let { k ->
+            match.format.copy(
+                sampleRateHz = k.sampleRate ?: match.format.sampleRateHz,
+                bitsPerSample = k.bitDepth ?: match.format.bitsPerSample,
+            )
+        } ?: match.format
         val finalized = trackFinalizer.finalizeFile(
             sourceFile = fetched,
-            track = effectiveTrack,
-            format = match.format,
+            // A row with no cover address takes the source's own cover for the file.
+            track = effectiveTrack.withArtFallback(match.coverArtUrl),
+            format = keptFormat,
+            // A trusted catalog's own title, artist, album and cover go into the file, whatever the
+            // row holds (a YouTube title and video frame): the file says what its audio is. The kept
+            // cover recorded below is then the catalog's too, also over one kept from an earlier
+            // YouTube download of the song (a FLAC upgrade).
+            catalog = CatalogFileTags.of(match.sourceId, match.catalog),
         )
         when (finalized) {
             is TrackFinalizer.FinalizeResult.Success -> {
@@ -1064,8 +1124,8 @@ class DownloadManager @Inject constructor(
                     file = File(finalized.committed.filePath),
                 )
 
-                runCatching { trackDao.setMetadataEmbeddedAt(track.id, System.currentTimeMillis()) }
-                    .onFailure { Log.w(TAG, "setMetadataEmbeddedAt failed for ${track.id}: ${it.message}") }
+                downloadedArt?.record(track.id, finalized.keptArtPath)
+                stampTaggedIf(finalized.tagged, track.id)
                 // v0.9.36 lyrics integration: mirrors the yt-dlp branch in
                 // executeDownload — enqueue lyrics on the same success
                 // boundary as the metadata stamp.

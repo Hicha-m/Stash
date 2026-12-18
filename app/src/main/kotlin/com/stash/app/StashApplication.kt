@@ -11,6 +11,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import coil3.SingletonImageLoader
 import android.util.Log
+import com.stash.core.common.startup.StartupSettled
 import com.stash.core.data.db.MixPinCleanup
 import com.stash.core.data.db.dao.ArtistProfileCacheDao
 import com.stash.core.data.db.dao.DiscoveryQueueDao
@@ -78,6 +79,10 @@ private const val DATA_SAVER_RETRY_MAX_STEPS = 12L
 
 @HiltAndroidApp
 class StashApplication : Application(), Configuration.Provider {
+
+    /** Spicy Lyrics' terms (§5, §7): the one-time purge of its old rows and files, and the 30-day cap at each start. */
+    @Inject
+    lateinit var lyricsRepository: com.stash.data.lyrics.LyricsRepository
 
     @Inject
     lateinit var workerFactory: HiltWorkerFactory
@@ -179,6 +184,15 @@ class StashApplication : Application(), Configuration.Provider {
     lateinit var qbdlxCredentialStore: com.stash.data.download.lossless.qbdlx.QbdlxCredentialStore
 
     @Inject
+    lateinit var lastFmSessionPreference: com.stash.core.data.lastfm.LastFmSessionPreference
+
+    @Inject
+    lateinit var listenBrainzPreference: com.stash.core.data.listenbrainz.ListenBrainzPreference
+
+    @Inject
+    lateinit var communityKeyStore: com.stash.core.data.community.CommunityKeyStore
+
+    @Inject
     lateinit var streamingPreference: com.stash.core.data.prefs.StreamingPreference
 
     @Inject
@@ -256,6 +270,10 @@ class StashApplication : Application(), Configuration.Provider {
     @Inject
     lateinit var losslessQuotaRefresher: com.stash.data.download.lossless.quota.LosslessQuotaRefresher
 
+    /** Keeps a copy of every downloaded song's cover on the phone, so covers show offline (#928). */
+    @Inject
+    lateinit var downloadedArtKeeper: com.stash.data.download.files.DownloadedArtKeeper
+
     /**
      * The add-ons the signed config turns on (`default_addons`) and the user's own: their kept
      * manifests at once (an offline cold start keeps the Tidal add-on), then a read whenever
@@ -263,6 +281,16 @@ class StashApplication : Application(), Configuration.Provider {
      */
     @Inject
     lateinit var addonRegistry: com.stash.core.addons.InTreeAddonRegistry
+
+    /**
+     * This install's own pass for Stash's Tidal add-on (anti-leech step 3): Android key attestation after each applied
+     * config while there is none, against the default add-ons before the pass goes in ([signedDefaultAddons]).
+     */
+    @Inject
+    lateinit var tidalInstallPass: com.stash.data.download.lossless.tidal.TidalInstallPass
+
+    @Inject
+    lateinit var signedDefaultAddons: com.stash.data.download.lossless.addon.SignedConfigDefaultAddons
 
     /**
      * The signed add-on index (the official list and the blocklist, add-ons phase 4 §1.5): its kept
@@ -303,6 +331,10 @@ class StashApplication : Application(), Configuration.Provider {
     @Inject
     lateinit var metadataBackfillScheduler: MetadataBackfillScheduler
 
+    /** Songs saved without their catalogue lookup in a busy sync: the pass for them is queued at start when any are left. */
+    @Inject
+    lateinit var owedTagLookups: com.stash.data.download.files.OwedTagLookups
+
     /** Gate for the one-time canonical re-key after schema 55, see [maybeEnqueueCanonicalRecompute]. */
     @Inject
     lateinit var canonicalRecomputeState: com.stash.core.data.library.CanonicalRecomputeState
@@ -329,6 +361,14 @@ class StashApplication : Application(), Configuration.Provider {
     /** Only to apply a library folder re-granted during a restore, see [RestoredFolderHandoff]. */
     @Inject
     lateinit var storagePreference: com.stash.core.data.prefs.StoragePreference
+
+    /** The one Mornye engine of the app (see MornyeModule); only the debug check uses it so far. Lazy: it is not made in a build that does not run it. */
+    @Inject
+    lateinit var mornyeEngine: dagger.Lazy<com.stash.core.mornye.MornyeEngine>
+
+    /** The Mornye extensions that are ready, as sources for the play order; started only when this build has Mornye on. */
+    @Inject
+    lateinit var mornyeAddons: dagger.Lazy<com.stash.core.addons.MornyeAddons>
 
     /** Forgets other Spotify accounts' sign-ins whose account is gone (a restore, a removal cut short). */
     @Inject
@@ -405,6 +445,10 @@ class StashApplication : Application(), Configuration.Provider {
         // Begin capturing the logcat tail as early as possible so the most
         // recent logs are available to attach when the user shares a report.
         logcatCapture.start()
+        // When this start counts as settled (first screen drawn and its content in): the head-start work below waits for it.
+        com.stash.app.startup.StartupWatcher.watch(this)
+        // Mornye PR 1 spike: prove the Rust engine runs on this phone (debug builds only, logcat tag MornyeSelfTest).
+        if (BuildConfig.MORNYE_ENABLED && BuildConfig.DEBUG) MornyeSelfTest.runInBackground(this, mornyeEngine.get())
         // Install the app-wide Coil ImageLoader synchronously so it is ready
         // for the first Compose frame (and any AsyncImage composed before any
         // async startup work completes).
@@ -477,7 +521,13 @@ class StashApplication : Application(), Configuration.Provider {
         startLosslessConfig()
         addonIndexFetcher.start(applicationScope, losslessConfigFetcher)
         addonRegistry.start(applicationScope, losslessConfigFetcher.refreshedAt)
+        // Mornye extensions: sources only in a build that has them on (debug until the feature is released). Off the
+        // main thread: the first look at the engine loads its native library (~5 ms on a Pixel 5, 2026-12-12).
+        if (BuildConfig.MORNYE_ENABLED) applicationScope.launch { mornyeAddons.get().start(applicationScope) }
+        // This install's own pass for Stash's Tidal add-on, once the add-on offers its check (anti-leech step 3).
+        tidalInstallPass.start(applicationScope, signedDefaultAddons.unpassed, losslessConfigFetcher.refreshedAt)
         losslessQuotaRefresher.start(applicationScope)
+        downloadedArtKeeper.start(applicationScope)
         // A restore whose user picked a different library folder than the
         // backup's: it could not be written before the restart (the live
         // DataStore still held pre-restore values), so apply it now, through
@@ -495,7 +545,12 @@ class StashApplication : Application(), Configuration.Provider {
         // YouTube PO tokens: learn a visitor id and boot BotGuard now, so the
         // first play's InnerTube URL passes the GVS wall instead of falling to
         // yt-dlp (13.8 s measured 2026-09-06). Best-effort; failures log only.
-        applicationScope.launch { runCatching { innerTubeClient.warmPoTokens() } }
+        // Once the start has settled (StartupSettled): BotGuard runs in a WebView, and making the first one held the
+        // main thread ~0.2 s (Pixel 5, 2026-12-12), right while Home drew its first content.
+        applicationScope.launch {
+            StartupSettled.await()
+            runCatching { innerTubeClient.warmPoTokens() }
+        }
         applicationScope.launch {
             // Best-effort: a startup DB write that throws (e.g.
             // SQLiteFullException on a device the user filled with FLAC) must
@@ -553,6 +608,14 @@ class StashApplication : Application(), Configuration.Provider {
         applicationScope.launch {
             runCatching { spotifyExtraSignInCleanup.clearOrphans() }
                 .onFailure { Log.w("StashStartup", "clearing orphaned Spotify sign-ins failed", it) }
+        }
+        // Logins an older version saved readable are sealed where they lie (LoginSeal). The supporter token and the
+        // Tidal pass seal their own when they load. A read each when there is nothing to do; never throws.
+        applicationScope.launch {
+            qbdlxCredentialStore.sealSaved()
+            lastFmSessionPreference.sealSaved()
+            listenBrainzPreference.sealSaved()
+            communityKeyStore.sealSaved()
         }
         // A playlist delete cut short by the process dying: its playlist is hidden and half
         // emptied, so finish it (last look L-N1).
@@ -612,8 +675,14 @@ class StashApplication : Application(), Configuration.Provider {
             //
             // Not under Battery Saver either: a nightly download and a QuickJS extraction are the
             // heaviest thing a cold start does, and downloads still freshen it themselves.
+            //
+            // And not before the start has settled (StartupSettled), at background priority: the
+            // extraction's python and QuickJS took ~3.5 s of CPU in the first 6 s of a cold start,
+            // on the two big cores, which pushed the main thread onto the little ones while Home
+            // drew (Pixel 5, 2026-12-12).
+            StartupSettled.await()
             if (!saverAtStart && connectivityMonitor.isConnected()) {
-                ytDlpManager.ensureFreshened()
+                ytDlpManager.prewarm()
             }
         }
         // Warm up music.youtube.com TLS + DNS in the first 2s of launch so
@@ -642,6 +711,7 @@ class StashApplication : Application(), Configuration.Provider {
             ArtistGenreWorker.schedulePeriodic(this@StashApplication)
             // Your record's taste once a day (nothing without an import): the mixes follow the newest plays
             com.stash.feature.record.taste.RecordTasteWorker.schedule(this@StashApplication)
+            com.stash.data.lyrics.worker.SpicyLyricsExpiryWorker.schedulePeriodic(this@StashApplication)
         }
         // Auto-sync used to be one delayed chain that nothing re-armed, so an
         // upgrading user with it on has no daily trigger yet. KEEP leaves an
@@ -751,7 +821,13 @@ class StashApplication : Application(), Configuration.Provider {
         // Health covers any rows that slipped through, and the worker's
         // own predicate is idempotent.
         maybeEnqueueQualityBackfill()
-        maybeEnqueueBlocklistIntegrity()
+        // Once the start has settled (StartupSettled): the sweep reads every track row, and it runs on every start
+        // (KEEP keeps only unfinished work), 2.4 s from 0.5 s after the start with 35,000 songs on a Pixel 5
+        // (2026-12-12), right while Home loaded its content.
+        applicationScope.launch {
+            StartupSettled.await()
+            maybeEnqueueBlocklistIntegrity()
+        }
         applicationScope.launch { maybeEnqueueCanonicalRecompute() }
         applicationScope.launch { maybeEnqueueDuplicateCleanup() }
         applicationScope.launch { maybeEnqueueExistingClipCheck() }
@@ -770,6 +846,7 @@ class StashApplication : Application(), Configuration.Provider {
         applicationScope.launch { maybeBackfillCodecsFromExtension() }
         applicationScope.launch { maybeBackfillTrackAlbums() }
         applicationScope.launch { maybePurgeRetiredSourceArtifacts() }
+        applicationScope.launch { maybePurgeSpicyLyrics() }
         // Every start until it has moved (a Keystore failure keeps the old keys for the next one).
         applicationScope.launch { ownTidalServerMigration.run() }
         applicationScope.launch { relabelYouTubeRowsClaimingSpotify() }
@@ -796,6 +873,15 @@ class StashApplication : Application(), Configuration.Provider {
         // Idempotent (re-installing the same binary does not re-enqueue).
         applicationScope.launch {
             metadataBackfillScheduler.scheduleIfNeeded()
+        }
+        applicationScope.launch {
+            try {
+                com.stash.data.download.backfill.TagLookupPass.scheduleIfOwed(applicationContext, owedTagLookups)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("StashStartup", "tag lookup pass not queued", e)
+            }
         }
         // No automatic lyrics walk over the library (owner decision 2026-10-21): the word-synced
         // upgrade runs only when the user asks (Settings → Playback → Lyrics → "Re-check library",
@@ -896,6 +982,21 @@ class StashApplication : Application(), Configuration.Provider {
             prefs.edit().putInt("artist_cache_version", ARTIST_CACHE_VERSION).apply()
         }
     }
+
+    private suspend fun maybePurgeSpicyLyrics() {
+        val prefs = getSharedPreferences("stash_migrations", MODE_PRIVATE)
+        if (prefs.getInt("spicy_lyrics_purge_version", 0) < SPICY_LYRICS_PURGE_VERSION) {
+            val purged = lyricsRepository.purgeSpicy(maxAgeMs = null, deleteSidecars = true)
+            Log.i("StashMigration", "maybePurgeSpicyLyrics: removed $purged stored Spicy Lyrics row(s) and their files")
+            prefs.edit().putInt("spicy_lyrics_purge_version", SPICY_LYRICS_PURGE_VERSION).apply()
+        }
+        runCatching { lyricsRepository.purgeSpicy() }
+            .onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w("StashMigration", "Spicy Lyrics expiry failed", it)
+            }
+    }
+
 
     /**
      * One-shot cleanup after a source is removed: deletes credentials and
@@ -1400,6 +1501,8 @@ class StashApplication : Application(), Configuration.Provider {
     }
 
     companion object {
+        private const val SPICY_LYRICS_PURGE_VERSION = 1
+
         /**
          * Never-again gate for the one-shot lyrics miss-stamp repair. NOT
          * version-keyed on purpose: post-fix 0L stamps are genuine misses

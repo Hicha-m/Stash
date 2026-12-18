@@ -5,6 +5,7 @@ import com.stash.core.data.audio.AudioDurationExtractor
 import com.stash.core.data.audio.AudioMetadata
 import com.stash.core.model.Track
 import com.stash.data.download.files.AlbumArtCache
+import com.stash.data.download.files.DownloadedArtRecorder
 import com.stash.data.download.files.FileOrganizer
 import com.stash.data.download.files.FileOrganizer.CommittedTrack
 import com.stash.data.download.files.MetadataEmbedder
@@ -43,13 +44,21 @@ class TrackFinalizer @Inject constructor(
     private val fileOrganizer: FileOrganizer,
     private val audioExtractor: AudioDurationExtractor,
     private val albumArtCache: AlbumArtCache,
+    /** A song saved without its catalogue lookup and without a library row yet is owed one by its file's path. */
+    private val owed: com.stash.data.download.files.OwedTagLookups? = null,
+    /** Keeps the embedded cover on the phone ([FinalizeResult.Success.keptArtPath]). */
+    private val artRecorder: DownloadedArtRecorder? = null,
 ) {
     /**
      * Embed metadata, commit to library, probe. Caller passes a [Track]
      * built from whatever shape they have ([com.stash.core.model.Track]
-     * for sync; a stub built from a TrackItem for search).
+     * for sync; a stub built from a TrackItem for search). A caller whose
+     * row has no cover address passes the source's own cover in
+     * [Track.albumArtUrl] (`withArtFallback`), so the file is never
+     * left without one.
      *
-     * Embedding is non-fatal — file remains playable on failure.
+     * Embedding is non-fatal — file remains playable on failure, and
+     * [FinalizeResult.Success.tagged] says so.
      * The probe in [FinalizeResult.Success.meta] may be null if the
      * committed file cannot be opened by [MediaMetadataRetriever].
      */
@@ -58,15 +67,35 @@ class TrackFinalizer @Inject constructor(
         track: Track,
         format: AudioFormat,
         embedMetadata: Boolean = true,
+        /**
+         * What the catalog the file came from says it is, for a download from one Stash trusts
+         * ([com.stash.data.download.files.CatalogFileTags.of] a match's source and its
+         * [com.stash.data.download.lossless.SourceResult.catalog]). The file is then tagged with the
+         * catalog's title, artist and album, and embeds (and keeps) the catalog's cover, whatever
+         * cover the row has: a row still holding a YouTube video frame no longer puts that frame in
+         * a FLAC. The file is still FILED under the row's own words ([track]), and the row is not
+         * renamed.
+         */
+        catalog: com.stash.data.download.files.CatalogFileTags? = null,
     ): FinalizeResult = try {
+        var lookupBusy = false
+        var tagged = false
+        var art: File? = null
         if (embedMetadata) {
-            val art = runCatching { albumArtCache.resolveArt(track) }
+            val catalogCover = catalog?.details?.coverArtUrl?.takeIf { it.isNotBlank() }?.let { track.copy(albumArtUrl = it) }
+            suspend fun resolve(of: Track): File? = runCatching { albumArtCache.resolveArt(of) }
                 .onFailure { e ->
                     if (e is CancellationException) throw e
                     Log.w(TAG, "art resolve failed: ${e.message}")
                 }
                 .getOrNull()
-            runCatching { metadataEmbedder.embedMetadata(sourceFile, track, art) }
+            // The catalog's cover first; the row's own when the catalog has none or it can't be fetched.
+            art = catalogCover?.let { resolve(it) } ?: resolve(track)
+            runCatching { metadataEmbedder.embedMetadataReporting(sourceFile, track, art, catalog = catalog) }
+                .onSuccess {
+                    lookupBusy = it.lookupBusy
+                    tagged = true
+                }
                 .onFailure { e ->
                     if (e is CancellationException) throw e
                     Log.w(TAG, "metadata embed failed: ${e.message}")
@@ -84,7 +113,18 @@ class TrackFinalizer @Inject constructor(
             trackId = track.id.takeIf { it > 0 },
         )
         val meta: AudioMetadata? = audioExtractor.extract(committed.filePath)
-        FinalizeResult.Success(committed, meta)
+        // A song with a row was marked by the embedder (by id). One without (search, single downloads) is marked
+        // now, by the path it was committed to: the row is written right after, well before the pass looks.
+        if (lookupBusy && track.id <= 0 && owed != null) {
+            runCatching { owed?.addPath(committed.filePath) }.onFailure {
+                if (it is CancellationException) throw it
+                Log.w(TAG, "owed lookup not recorded for ${committed.filePath}: ${it.message}")
+            }
+        }
+        // The cover just embedded, kept on the phone now that the file is in the library: the caller records it
+        // with the row. Kept even when the tag pass failed: the cover is the song's all the same.
+        val keptArtPath = artRecorder?.keep(art)
+        FinalizeResult.Success(committed, meta, tagged = tagged, keptArtPath = keptArtPath)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -93,13 +133,20 @@ class TrackFinalizer @Inject constructor(
 
     sealed interface FinalizeResult {
         /**
-         * File was successfully embedded, committed, and probed.
+         * File was committed and probed.
          * [meta] is null only if [AudioDurationExtractor] could not
          * open the committed file (rare; file is still on disk and playable).
+         *
+         * @property tagged the tag pass succeeded. False when it failed or was skipped: the caller then
+         *   leaves `metadata_embedded_at` unset, so the background re-tag tries the file again.
+         * @property keptArtPath the embedded cover's copy kept on the phone (DownloadedArtRecorder), for
+         *   the caller to record in the row; null when there was none.
          */
         data class Success(
             val committed: CommittedTrack,
             val meta: AudioMetadata?,
+            val tagged: Boolean = true,
+            val keptArtPath: String? = null,
         ) : FinalizeResult
 
         /** A fatal step (commit) failed; the temp file has been deleted by the caller. */

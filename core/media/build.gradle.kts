@@ -50,6 +50,14 @@ android {
             isIncludeAndroidResources = true
         }
     }
+
+    // The device-test APK (connectedDebugAndroidTest): the same OSGi manifest clash as the app's (Bouncy Castle and
+    // jspecify both carry it; nothing on Android reads it).
+    packaging {
+        resources {
+            excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+        }
+    }
 }
 
 dependencies {
@@ -62,6 +70,8 @@ dependencies {
     implementation(project(":data:download"))
     // Stash Add-ons v1: the add-on stream rungs (AddonStreamRungs).
     implementation(project(":core:addons"))
+    // Mornye extensions: the data source that reads their songs.
+    implementation(project(":core:mornye"))
     // Cloud storage (Dropbox / OneDrive): stash-cloud:// items resolve through data:cloud.
     implementation(project(":data:cloud"))
     // YT Music client for the streaming-fallback search-by-metadata path
@@ -76,6 +86,7 @@ dependencies {
     implementation(libs.media3.datasource)
     implementation(libs.media3.datasource.okhttp)
     implementation(libs.media3.database)
+    implementation(libs.media3.ffmpeg.decoder)
 
     // Hilt
     implementation(libs.hilt.android)

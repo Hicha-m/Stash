@@ -1,17 +1,18 @@
 package com.stash.app.navigation
+import androidx.annotation.StringRes
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.navigation.NavController
 import androidx.navigation.NavDestination.Companion.hasRoute
 import com.stash.core.ui.icons.StashNavIcons
 import kotlinx.serialization.Serializable
 
-enum class TopLevelDestination(val selectedIcon: ImageVector, val unselectedIcon: ImageVector, val label: String, val route: Any) {
+enum class TopLevelDestination(val selectedIcon: ImageVector, val unselectedIcon: ImageVector, @StringRes val label: Int, val route: Any) {
     // One Iconsax "Broken" glyph per tab for both states, as in Namida; the bar tints it.
-    HOME(StashNavIcons.Home, StashNavIcons.Home, "Home", HomeRoute),
-    LIBRARY(StashNavIcons.Library, StashNavIcons.Library, "Library", LibraryRoute),
-    SEARCH(StashNavIcons.Search, StashNavIcons.Search, "Search", SearchRoute),
-    SYNC(StashNavIcons.Sync, StashNavIcons.Sync, "Sync", SyncRoute),
-    SETTINGS(StashNavIcons.Settings, StashNavIcons.Settings, "Settings", SettingsRoute),
+    HOME(StashNavIcons.Home, StashNavIcons.Home, com.stash.app.R.string.nav_home, HomeRoute),
+    LIBRARY(StashNavIcons.Library, StashNavIcons.Library, com.stash.app.R.string.nav_library, LibraryRoute),
+    SEARCH(StashNavIcons.Search, StashNavIcons.Search, com.stash.app.R.string.nav_search, SearchRoute),
+    SYNC(StashNavIcons.Sync, StashNavIcons.Sync, com.stash.app.R.string.nav_sync, SyncRoute),
+    SETTINGS(StashNavIcons.Settings, StashNavIcons.Settings, com.stash.app.R.string.nav_settings, SettingsRoute),
 }
 
 @Serializable data object HomeRoute
@@ -43,6 +44,9 @@ enum class TopLevelDestination(val selectedIcon: ImageVector, val unselectedIcon
 @Serializable data object SettingsAddonsRoute
 /** One add-on's page (§2.9); [key]: its row in the play order, `tidal` or `addon:<id>`. Never a link. */
 @Serializable data class SettingsAddonRoute(val key: String)
+
+/** Settings › Add-ons › Mornye extensions; with a key, opened at that extension's settings. */
+@Serializable data class SettingsMornyeRoute(val key: String? = null)
 /**
  * Add from a link (§2.2). [link]: a link shared to Stash or an official add-on's, read as the screen opens.
  * [replace]: the handle of the add-on whose link is being replaced, from its page.
@@ -59,6 +63,8 @@ enum class TopLevelDestination(val selectedIcon: ImageVector, val unselectedIcon
 @Serializable data object SettingsHomeLayoutRoute
 @Serializable data object SettingsAboutRoute
 @Serializable data class MixBuilderRoute(val recipeId: Long? = null)
+/** Playlists from Opus. With [playlistId], a saved one is opened to be changed; 0 starts a new one. */
+@Serializable data class MadeForYouRoute(val playlistId: Long = 0)
 @Serializable data class SharedMixRoute(val shareId: String)
 @Serializable data class SharedTrackRoute(val link: String)
 /** A pasted or shared Spotify / YouTube link ([com.stash.core.data.link.MusicLinks]): its preview and Add to library. */
@@ -71,6 +77,12 @@ enum class TopLevelDestination(val selectedIcon: ImageVector, val unselectedIcon
  * pairing link opened from outside (spec 2026-10-10 link-sync §2.2).
  */
 @Serializable data class WebLinkRoute(val link: String? = null)
+/**
+ * The Stash account flow, full screen (plan 2026-11-29 A2): [start] is one of the settings feature's `AccountStart` places
+ * (welcome, create, sign in, the steps a sign-up still owes, a new password, sign out everywhere, a new recovery code, the
+ * likes question). Only navigated to while `BuildConfig.ACCOUNTS_ENABLED` is on.
+ */
+@Serializable data class AccountRoute(val start: String = "welcome")
 // Community's routes. StashNavHost pops them while Community is off: a new one must join that check.
 /** Community's See all (spec 2026-09-26 §3); [mine] opens it on Mine (after a live_limit). */
 @Serializable data class CommunityRoute(val mine: Boolean = false)
@@ -156,6 +168,8 @@ data class SearchAlbumRoute(
     // rows, the artist page's Qobuz albums). Qobuz sends no release type, so this
     // tells a single from an album. Defaulted like [source].
     val qobuzTrackCount: Int? = null,
+    // A Tidal link that named a song: its id, to scroll to (with a blank [browseId], the album is found from it).
+    val highlightTrack: String? = null,
 )
 
 /** "See all" Qobuz-playlist browse, filtered by the [genre] chip label ("All" = none). */

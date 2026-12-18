@@ -6,9 +6,13 @@ core/data/src/test/resources/backcover/*.ppm binary
 # FLAC fixtures for FlacAudioEnd: frames and CRCs, never line endings.
 core/data/src/test/resources/flac/*.flac binary
 data/download/src/test/resources/flac/*.flac binary
+# ALAC fixture for UndecodableAudioPlayerTest (#1018): an MP4 file, never line endings.
+core/media/src/test/resources/alac/*.m4a binary
 # Your record's bundled page is the fork's build byte for byte (a template string in a chunk keeps its line breaks).
 feature/record/src/main/assets/** -text
 # Your record's card-parity fixture is the fork's file byte for byte (made by the record's own code).
 feature/record/src/test/resources/parity/*.json -text
 # The Spotify export fixture is stash-player's docs/spotify-export/fixture/ byte for byte (the golden test's truth).
 feature/record/src/test/resources/spotify-export/** -text
+# The stash-eq v1 vectors are pinned by SHA-256 here, in stash-desktop and in stash-player: keep their bytes as written.
+core/media/src/test/resources/eq/*.json -text

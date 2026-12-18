@@ -33,12 +33,18 @@ include(":core:media")
 include(":core:auth")
 include(":core:network")
 include(":core:addons")
+include(":core:mornye")
 
 include(":data:spotify")
 include(":data:ytmusic")
 include(":data:download")
 include(":data:lyrics")
 include(":data:cloud")
+
+// The YouTube Music extension: radio, and later Home's shelves. Detachable — it only
+// implements hooks in :core, so this include plus one dependency line in
+// app/build.gradle.kts is the whole of its footprint on the project.
+include(":ext:ytmusic")
 
 include(":feature:home")
 include(":feature:library")
@@ -51,3 +57,6 @@ include(":feature:listening")
 include(":feature:record")
 
 include(":data:soundcloud")
+
+// Records the app's Baseline Profile on a phone (app/src/main/baselineProfiles); never part of an ordinary build.
+include(":baselineprofile")

@@ -147,6 +147,35 @@ class RoomMirrorLibraryTest {
         assertThat(onward.likes).containsExactly(idOf("New one") to true, idOf("New one") to false).inOrder()
     }
 
+    @Test fun `each like says where it is liked, the services with a Liked Songs list are the ones it decides, and a cleared heart stays on its list`() = runTest {
+        val spotifyLiked = db.playlistDao().insert(PlaylistEntity(name = "Liked Songs", source = MusicSource.SPOTIFY, sourceId = "spotify_liked", type = PlaylistType.LIKED_SONGS))
+        // An empty list still says this phone syncs that service's likes.
+        db.playlistDao().insert(PlaylistEntity(name = "Liked Music", source = MusicSource.YOUTUBE, sourceId = "yt_liked", type = PlaylistType.LIKED_SONGS))
+        db.playlistDao().insertCrossRef(PlaylistTrackCrossRef(playlistId = spotifyLiked, trackId = track("Heart and Spotify", stashLiked = true), position = 0))
+        db.playlistDao().insertCrossRef(PlaylistTrackCrossRef(playlistId = spotifyLiked, trackId = track("Spotify only"), position = 1))
+        track("Heart only", stashLiked = true)
+        track("Not liked")
+
+        assertThat(lib.likes().associate { it.s.title to (it.likedOn to it.external) }).containsExactly(
+            "Heart and Spotify", listOf("stash", "spotify") to false,
+            "Spotify only", listOf("spotify") to true,
+            "Heart only", listOf("stash") to false,
+        )
+        assertThat(lib.likeServices()).containsExactly("spotify", "youtube")
+
+        // A like from another device without `stash` (sync-v1 §7.1 rule 7): the Stash like goes, the Spotify list keeps the song.
+        val digest = db.mirrorDao().likesDigest()
+        val w = lib.setLikes(on = emptyList(), off = listOf(song("Heart and Spotify"), song("Spotify only")), at = 100)
+        // No like came or went, but where one is liked did: the change signal sees it (a run sends the new origins).
+        assertThat(db.mirrorDao().likesDigest()).isNotEqualTo(digest)
+        assertThat(w.unliked.map { it.first.title }).containsExactly("Heart and Spotify")
+        assertThat(lib.likes().associate { it.s.title to it.likedOn }).containsExactly(
+            "Heart and Spotify", listOf("spotify"),
+            "Spotify only", listOf("spotify"),
+            "Heart only", listOf("stash"),
+        )
+    }
+
     @Test fun `a browser's live play under an hour old is owed to YouTube history while that is on, and nothing else is`() = runTest {
         val onward = Onward(historySince = NOW - 10 * HOUR)
         val lib = sendingLib(onward)
@@ -349,12 +378,275 @@ class RoomMirrorLibraryTest {
         assertThat(db.trackDao().getById(1)).isNotNull() // the songs stay
     }
 
+    // -- Edit order (three-way proof, 2026-11-30: a move on the phone never reached the computer or the web) -------------------
+
+    /** A playlist the mirror wrote, songs "1", "2", "3" in that order. */
+    private suspend fun mirrored(mid: String = "m_OOOOOOOOOOOOOOOO"): Long {
+        for (t in listOf("1", "2", "3")) track(t)
+        return lib.putPlaylist(null, mid, "Road trip", listOf(song("1"), song("2"), song("3"))).id
+    }
+
+    @Test fun `a move in Edit order is the order the mirror reads, the order the screen shows`() = runTest {
+        val id = mirrored()
+        // "3" dragged to the top (above "1"), as the screen's drop calls it.
+        assertThat(db.playlistOrderDao().move(id, idOf("3"), beforeTrackId = idOf("1"), afterTrackId = null)).isTrue()
+
+        assertThat(db.playlistOrderDao().memberIdsInOrder(id)).containsExactly(idOf("3"), idOf("1"), idOf("2")).inOrder()
+        assertThat(lib.playlist(id)!!.items.map { it.title }).containsExactly("3", "1", "2").inOrder()
+    }
+
+    @Test fun `a move in Edit order moves the mirror's playlist digest, and the order tables are watched`() = runTest {
+        val id = mirrored()
+        val before = db.mirrorDao().playlistsDigest(listOf(id))
+        db.playlistOrderDao().move(id, idOf("3"), beforeTrackId = idOf("1"), afterTrackId = null)
+        val seeded = db.mirrorDao().playlistsDigest(listOf(id))
+        assertThat(seeded).isNotEqualTo(before)
+        // A second move on an order already its own: only a rank changes.
+        db.playlistOrderDao().move(id, idOf("1"), beforeTrackId = null, afterTrackId = idOf("2"))
+        assertThat(db.mirrorDao().playlistsDigest(listOf(id))).isNotEqualTo(seeded)
+        assertThat(MirrorTriggers.TABLES.toList()).containsAtLeast("playlist_order", "playlist_order_entries")
+        // Every watched name is a table of this database (Room refuses an observer naming one that isn't).
+        val observer = object : androidx.room.InvalidationTracker.Observer(MirrorTriggers.TABLES) {
+            override fun onInvalidated(tables: Set<String>) = Unit
+        }
+        db.invalidationTracker.addObserver(observer)
+        db.invalidationTracker.removeObserver(observer)
+    }
+
+    @Test fun `a merged order written over a listener's own order is the order shown, and read back`() = runTest {
+        val id = mirrored()
+        db.playlistOrderDao().move(id, idOf("3"), beforeTrackId = idOf("1"), afterTrackId = null) // shown: 3 1 2
+        // The engine's merge (this phone's move and another device's) wrote 2 3 1; the positions held 1 2 3 before.
+        lib.putPlaylist(id, "m_OOOOOOOOOOOOOOOO", "Road trip", listOf(song("2"), song("3"), song("1")))
+
+        assertThat(db.playlistOrderDao().memberIdsInOrder(id)).containsExactly(idOf("2"), idOf("3"), idOf("1")).inOrder()
+        assertThat(lib.playlist(id)!!.items.map { it.title }).containsExactly("2", "3", "1").inOrder()
+        // The same merged order as the positions already hold, under a listener's order that differs: the shown one goes too.
+        db.playlistOrderDao().move(id, idOf("1"), beforeTrackId = idOf("2"), afterTrackId = null) // shown: 1 2 3
+        lib.putPlaylist(id, "m_OOOOOOOOOOOOOOOO", "Road trip", listOf(song("2"), song("3"), song("1")))
+        assertThat(lib.playlist(id)!!.items.map { it.title }).containsExactly("2", "3", "1").inOrder()
+    }
+
+    @Test fun `M-g - a move in Edit order made while a run merged stays, and is the order read next`() = runTest {
+        val id = mirrored()
+        val read = lib.playlist(id)!! // what the run read: 1 2 3
+        // Meanwhile the listener drags 3 to the top.
+        db.playlistOrderDao().move(id, idOf("3"), beforeTrackId = idOf("1"), afterTrackId = null)
+        // The run writes its merge of what it read (another device renamed it only).
+        lib.putPlaylist(id, "m_OOOOOOOOOOOOOOOO", "Road trip!", listOf(song("1"), song("2"), song("3")), shown = read.order)
+
+        assertThat(lib.playlist(id)!!.items.map { it.title }).containsExactly("3", "1", "2").inOrder()
+        assertThat(db.playlistDao().getById(id)!!.name).isEqualTo("Road trip!")
+        // Nothing moved since the read: the merged order is the one shown, as before.
+        val again = lib.playlist(id)!!
+        lib.putPlaylist(id, "m_OOOOOOOOOOOOOOOO", "Road trip!", listOf(song("2"), song("3"), song("1")), shown = again.order)
+        assertThat(lib.playlist(id)!!.items.map { it.title }).containsExactly("2", "3", "1").inOrder()
+    }
+
+    // -- Rows the mirror doesn't carry (review M4: another device's edit took them out of the playlist here) --------------------
+
+    /** A playlist the mirror made (as mirror id [mid]), holding [rows] (track ids) in that order. */
+    private suspend fun playlistOf(vararg rows: Long, mid: String = "m_HHHHHHHHHHHHHHHH"): Long {
+        val id = db.playlistDao().insert(
+            PlaylistEntity(name = "Road trip", source = MusicSource.BOTH, sourceId = "custom_sync_$mid", type = PlaylistType.CUSTOM),
+        )
+        rows.forEachIndexed { i, t -> db.playlistDao().insertCrossRef(PlaylistTrackCrossRef(id, t, i)) }
+        return id
+    }
+
+    /** A file with no tags: no title, no artist. The mirror can't describe it, so no other device could ever find it. */
+    private suspend fun untagged(file: String) =
+        db.trackDao().insert(TrackEntity(title = "", artist = "", source = MusicSource.LOCAL, isDownloaded = true, filePath = file))
+
+    @Test fun `M4 - a file with no tags stays in a mirrored playlist another device edits, after the song it followed`() = runTest {
+        for (t in listOf("1", "2", "3")) track(t)
+        val x = untagged("/music/x.mp3")
+        val y = untagged("/music/y.mp3")
+        // Shown here: 1, X, 2, Y, 3. The mirror carries 1, 2, 3 only.
+        val id = playlistOf(idOf("1"), x, idOf("2"), y, idOf("3"))
+        assertThat(lib.playlist(id)!!.let { it.items.map { s -> s.title } to it.held }).isEqualTo(listOf("1", "2", "3") to 2)
+
+        // Another device's version: 2 removed, a new song at the end. X stays after 1; Y, whose song (2) went, after 1 too.
+        lib.putPlaylist(id, "m_HHHHHHHHHHHHHHHH", "Road trip", listOf(song("1"), song("3"), song("New")))
+        assertThat(db.playlistOrderDao().memberIdsInOrder(id)).containsExactly(idOf("1"), x, y, idOf("3"), idOf("New")).inOrder()
+        assertThat(lib.playlist(id)!!.items.map { it.title }).containsExactly("1", "3", "New").inOrder()
+        assertThat(db.playlistDao().getById(id)!!.trackCount).isEqualTo(5)
+
+        // Moved first by another device: X goes with the song it followed.
+        lib.putPlaylist(id, "m_HHHHHHHHHHHHHHHH", "Road trip", listOf(song("3"), song("1"), song("New")))
+        assertThat(db.playlistOrderDao().memberIdsInOrder(id)).containsExactly(idOf("3"), idOf("1"), x, y, idOf("New")).inOrder()
+    }
+
+    @Test fun `M4 - songs past the cap stay when another device's version is written, and the playlist says it is over`() = runTest {
+        val capped = RoomMirrorLibrary(db, HandoffSongMatcher(db.trackDao(), music, db), StashLikedPlaylistRepository(db.playlistDao(), db.trackDao(), music), MemoryAliasStore(), cap = 3)
+        for (t in listOf("1", "2", "3", "4", "5")) track(t)
+        val id = playlistOf(idOf("1"), idOf("2"), idOf("3"), idOf("4"), idOf("5"))
+        val v = capped.playlist(id)!!
+        assertThat(v.items.map { it.title }).containsExactly("1", "2", "3").inOrder()
+        assertThat(v.held).isEqualTo(2)
+        assertThat(v.overCap).isTrue()
+
+        capped.putPlaylist(id, "m_HHHHHHHHHHHHHHHH", "Road trip", listOf(song("2"), song("1"), song("3")))
+        assertThat(db.playlistOrderDao().memberIdsInOrder(id)).containsExactly(idOf("2"), idOf("1"), idOf("3"), idOf("4"), idOf("5")).inOrder()
+        // Under the cap, nothing is held.
+        val short = playlistOf(idOf("1"), idOf("2"), mid = "m_UUUUUUUUUUUUUUUU")
+        assertThat(capped.playlist(short)!!.let { it.held to it.overCap }).isEqualTo(0 to false)
+    }
+
+    // -- A sign-out and back in (three-way proof, 2026-11-30: a copy with one song more was overwritten by the account's) -------
+
+    @Test fun `while signed in, a playlist the mirror made is found again by its mirror id (a lost mapping makes no second copy)`() = runTest {
+        for (t in listOf("1", "2")) track(t)
+        val first = lib.putPlaylist(null, "m_VVVVVVVVVVVVVVVV", "Evening", listOf(song("1"), song("2"))).id
+        assertThat(lib.putPlaylist(null, "m_VVVVVVVVVVVVVVVV", "Evening", listOf(song("2"))).id).isEqualTo(first)
+    }
+
+    @Test fun `after a sign-out a mirrored copy is this phone's own - the account's version arriving again goes beside it`() = runTest {
+        for (t in listOf("1", "2", "3")) track(t)
+        val mine = lib.putPlaylist(null, "m_VVVVVVVVVVVVVVVV", "Evening", listOf(song("1"), song("2"))).id
+        lib.forget() // signed out: the mapping goes with the mirror's state
+        // Edited while signed out: one song more, so the first merge keeps it as a playlist of its own (a new mirror id).
+        db.playlistDao().insertCrossRef(PlaylistTrackCrossRef(mine, idOf("3"), 2))
+
+        // Signed in again: the account's Evening arrives, mapped to no playlist here.
+        val theirs = lib.putPlaylist(null, "m_VVVVVVVVVVVVVVVV", "Evening", listOf(song("1"), song("2"))).id
+
+        assertThat(theirs).isNotEqualTo(mine)
+        assertThat(lib.playlist(mine)!!.items.map { it.title }).containsExactly("1", "2", "3").inOrder()
+        assertThat(lib.playlist(theirs)!!.items.map { it.title }).containsExactly("1", "2").inOrder()
+        assertThat(db.playlistDao().getById(mine)!!.sourceId).startsWith("custom_")
+        assertThat(db.playlistDao().getById(mine)!!.sourceId).doesNotContain("sync")
+    }
+
     @Test fun `a Spotify-synced playlist is read-only for the mirror`() = runTest {
         val sp = db.playlistDao().insert(PlaylistEntity(name = "Discover Weekly", source = MusicSource.SPOTIFY, sourceId = "37i9dQZEVXcJ", type = PlaylistType.CUSTOM, syncEnabled = true))
         val mine = db.playlistDao().insert(PlaylistEntity(name = "Mine", source = MusicSource.BOTH, sourceId = "custom_1", type = PlaylistType.CUSTOM, syncEnabled = true))
         val byId = lib.playlists().associateBy { it.id }
         assertThat(byId.getValue(sp).ro).isTrue()
         assertThat(byId.getValue(mine).ro).isFalse()
+    }
+
+    // -- Playlist covers: the phone's own cover file is the tile's art_url (sync-v1 §12), a service's picture is not carried ---
+
+    private fun jpegBytes(tag: Int) =
+        byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte(), 0xc0.toByte(), 0, 8, 8, 2, 0, 2, 0, 0) + ByteArray(30) { tag.toByte() }
+
+    @Test fun `a cover set by the mirror is the playlist's art url, read back as the same picture, and a removal clears only an own cover`() = runTest {
+        val dir = java.io.File(context.cacheDir, "covers-${System.nanoTime()}")
+        val lib = RoomMirrorLibrary(
+            db, HandoffSongMatcher(db.trackDao(), music, db), StashLikedPlaylistRepository(db.playlistDao(), db.trackDao(), music),
+            MemoryAliasStore(), coverDir = dir,
+        )
+        val own = db.playlistDao().insert(PlaylistEntity(name = "Own", source = MusicSource.SPOTIFY, sourceId = "cover_Own", type = PlaylistType.CUSTOM))
+        val service = db.playlistDao().insert(PlaylistEntity(name = "Service", source = MusicSource.SPOTIFY, sourceId = "cover_Service", type = PlaylistType.CUSTOM, artUrl = "https://i.scdn.co/image/x"))
+        val none = db.playlistDao().insert(PlaylistEntity(name = "None", source = MusicSource.SPOTIFY, sourceId = "cover_None", type = PlaylistType.CUSTOM))
+
+        assertThat(lib.cover(none)).isEqualTo(LocalCover.None)
+        assertThat(lib.cover(service)).isEqualTo(LocalCover.Other) // never uploaded, never a removal
+        assertThat(lib.cover(9_999L)).isNull() // the playlist is gone
+
+        val a = jpegBytes(1)
+        assertThat(lib.setCover(own, a, LocalCover.None)).isTrue()
+        assertThat(db.playlistDao().getById(own)!!.artUrl).startsWith("file:")
+        val c = lib.cover(own) as LocalCover.Jpeg
+        assertThat(c.size).isEqualTo(a.size)
+        assertThat(c.w).isEqualTo(512) // the frame header above: 8 high, 512 wide
+        assertThat(lib.coverBytes(own)).isEqualTo(a)
+        // Changed: the cache follows the art url.
+        val firstFile = java.io.File(db.playlistDao().getById(own)!!.artUrl!!.substringBefore('?').removePrefix("file://"))
+        assertThat(lib.setCover(own, jpegBytes(2), c)).isTrue()
+        assertThat(firstFile.exists()).isFalse() // the file it replaced is nobody's
+        assertThat((lib.cover(own) as LocalCover.Jpeg).sha).isNotEqualTo(c.sha)
+
+        assertThat(lib.setCover(service, null, LocalCover.Other)).isTrue() // a service's picture stays
+        assertThat(db.playlistDao().getById(service)!!.artUrl).isEqualTo("https://i.scdn.co/image/x")
+        assertThat(lib.setCover(own, null, lib.cover(own)!!)).isTrue()
+        assertThat(db.playlistDao().getById(own)!!.artUrl).isNull()
+        assertThat(lib.cover(own)).isEqualTo(LocalCover.None)
+        assertThat(lib.coverBytes(own)).isNull()
+    }
+
+    @Test fun `a cover is written only while the playlist's cover is still what the run decided on - a photo picked meanwhile stays`() = runTest {
+        val dir = java.io.File(context.cacheDir, "covers-${System.nanoTime()}")
+        val lib = RoomMirrorLibrary(
+            db, HandoffSongMatcher(db.trackDao(), music, db), StashLikedPlaylistRepository(db.playlistDao(), db.trackDao(), music),
+            MemoryAliasStore(), coverDir = dir,
+        )
+        val id = db.playlistDao().insert(PlaylistEntity(name = "P", source = MusicSource.SPOTIFY, sourceId = "cover_race", type = PlaylistType.CUSTOM))
+        val decidedOn = lib.cover(id)!! // None: the run decided to take the space's cover
+        // The listener picks a photo (the picker writes <id>.jpg in place and sets the art url) while the cover downloads.
+        dir.mkdirs()
+        val picked = java.io.File(dir, "$id.jpg").also { it.writeBytes(jpegBytes(9)) }
+        db.playlistDao().updateArtUrl(id, "file://${picked.absolutePath}?v=1")
+
+        assertThat(lib.setCover(id, jpegBytes(1), decidedOn)).isFalse()
+        assertThat(picked.readBytes()).isEqualTo(jpegBytes(9))
+        assertThat(db.playlistDao().getById(id)!!.artUrl).isEqualTo("file://${picked.absolutePath}?v=1")
+        assertThat(dir.listFiles()!!.map { it.name }).containsExactly("$id.jpg") // the downloaded file was dropped, no .tmp left
+        assertThat(lib.coverBytes(id)).isEqualTo(jpegBytes(9))
+        // The picker's own file is an own cover: a removal from the space takes it.
+        assertThat(lib.setCover(id, null, lib.cover(id)!!)).isTrue()
+        assertThat(db.playlistDao().getById(id)!!.artUrl).isNull()
+    }
+
+    @Test fun `a mix's art replacing a cover picture deletes its file`() = runTest {
+        val dir = java.io.File(context.cacheDir, "playlist_covers")
+        dir.mkdirs()
+        val f = java.io.File(dir, "7-abc.jpg").also { it.writeBytes(jpegBytes(3)) }
+        com.stash.core.data.db.PlaylistCoverFiles.deleteIfOwn("https://i.scdn.co/x") // not ours: nothing
+        assertThat(f.exists()).isTrue()
+        com.stash.core.data.db.PlaylistCoverFiles.deleteIfOwn("file://${f.absolutePath}?v=1")
+        assertThat(f.exists()).isFalse()
+    }
+
+    @Test fun `a picked photo in a file of its own is the user's cover, and so is an older id jpg`() = runTest {
+        val dir = java.io.File(context.filesDir, "playlist_covers-${System.nanoTime()}").also { it.mkdirs() }
+        val lib = RoomMirrorLibrary(
+            db, HandoffSongMatcher(db.trackDao(), music, db), StashLikedPlaylistRepository(db.playlistDao(), db.trackDao(), music),
+            MemoryAliasStore(), coverDir = dir,
+        )
+        val id = db.playlistDao().insert(PlaylistEntity(name = "P", source = MusicSource.SPOTIFY, sourceId = "cover_pick", type = PlaylistType.CUSTOM))
+        val name = com.stash.core.data.db.PlaylistCoverFiles.uniqueName(id)
+        assertThat(com.stash.core.data.db.PlaylistCoverFiles.namesOf(id).matches(name)).isTrue()
+        val picked = java.io.File(dir, name).also { it.writeBytes(jpegBytes(4)) }
+        db.playlistDao().updateArtUrl(id, "file://${picked.absolutePath}?v=1")
+        assertThat(lib.cover(id)).isInstanceOf(LocalCover.Jpeg::class.java)
+        assertThat(lib.coverBytes(id)).isEqualTo(jpegBytes(4))
+        // A pick on a phone from before: <id>.jpg.
+        val old = java.io.File(dir, "$id.jpg").also { it.writeBytes(jpegBytes(5)) }
+        db.playlistDao().updateArtUrl(id, "file://${old.absolutePath}?v=2")
+        assertThat(lib.coverBytes(id)).isEqualTo(jpegBytes(5))
+        // Another playlist's file name is not this one's.
+        val other = java.io.File(dir, "${id + 1}-ab.jpg").also { it.writeBytes(jpegBytes(6)) }
+        db.playlistDao().updateArtUrl(id, "file://${other.absolutePath}?v=3")
+        assertThat(lib.cover(id)).isEqualTo(LocalCover.Other)
+    }
+
+    @Test fun `a changed cover deletes the file the old art url named unless it is the new one, and a delete takes them all`() = runTest {
+        val dir = java.io.File(context.filesDir, "playlist_covers").also { it.mkdirs() }
+        val id = db.playlistDao().insert(PlaylistEntity(name = "P", source = MusicSource.SPOTIFY, sourceId = "cover_leak", type = PlaylistType.CUSTOM))
+        val taken = java.io.File(dir, "$id-aa11.jpg").also { it.writeBytes(jpegBytes(1)) } // taken from the web account
+        val pick = java.io.File(dir, "$id-bb22.jpg").also { it.writeBytes(jpegBytes(2)) }
+        db.playlistDao().updateArtUrl(id, "file://${taken.absolutePath}?v=1")
+        // The user picks: the art url swaps, the taken file is deleted, the new one stays.
+        val old = db.playlistDao().swapArtUrl(id, "file://${pick.absolutePath}?v=2")
+        assertThat(old).isEqualTo("file://${taken.absolutePath}?v=1")
+        com.stash.core.data.db.PlaylistCoverFiles.deleteIfOwn(old, "file://${pick.absolutePath}?v=2")
+        assertThat(taken.exists()).isFalse()
+        assertThat(pick.exists()).isTrue()
+        // The same file under a new ?v= is still the new one.
+        com.stash.core.data.db.PlaylistCoverFiles.deleteIfOwn("file://${pick.absolutePath}?v=2", "file://${pick.absolutePath}?v=3")
+        assertThat(pick.exists()).isTrue()
+        // A service's picture or a mosaic is never a file to delete.
+        com.stash.core.data.db.PlaylistCoverFiles.deleteIfOwn("https://i.scdn.co/x|https://i.scdn.co/y", null)
+        // The playlist goes: every file of it.
+        val extra = java.io.File(dir, "$id.jpg").also { it.writeBytes(jpegBytes(3)) }
+        val others = java.io.File(dir, "${id + 1}-cc.jpg").also { it.writeBytes(jpegBytes(3)) }
+        com.stash.core.data.db.PlaylistCoverFiles.deleteAllFor(dir, id)
+        assertThat(pick.exists()).isFalse()
+        assertThat(extra.exists()).isFalse()
+        assertThat(others.exists()).isTrue() // another playlist's
+        others.delete()
     }
 
     private companion object {

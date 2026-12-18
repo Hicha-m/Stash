@@ -46,7 +46,10 @@ import com.stash.data.download.files.ReorganizeLibraryState
 import com.stash.data.download.lossless.LosslessAvailability
 import com.stash.data.download.lossless.LosslessQualityTier
 import com.stash.data.download.lossless.LosslessSourcePreferences
+import com.stash.data.download.lossless.ProbeState
 import com.stash.data.download.lossless.RoutingRow
+import com.stash.data.download.lossless.RoutingState
+import com.stash.data.download.lossless.SourceProbe
 import com.stash.data.download.lossless.qbdlx.QbdlxCredentialStore
 import com.stash.data.download.lossless.qbdlx.QobuzAccountConnector
 import com.stash.data.download.lossless.qbdlx.QobuzLoginResult
@@ -55,6 +58,7 @@ import com.stash.core.data.repository.MusicRepository
 import com.stash.core.model.QualityTier
 import com.stash.core.model.ThemeMode
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -62,7 +66,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -88,9 +95,21 @@ private const val SPOTIFY_COOKIE_INVALID = "Invalid or expired sp_dc cookie. Ple
  * Audio quality changes are persisted to DataStore via [QualityPreference] so they
  * survive app restarts and are picked up by the download pipeline.
  *
- * Equalizer state is managed by [EqualizerViewModel] on the dedicated EQ screen;
- * this ViewModel no longer owns any EQ methods.
+ * Equalizer state is managed by [com.stash.feature.settings.equalizer.SoundViewModel] on the Sound sheet;
+ * this ViewModel owns no EQ methods.
  */
+
+/**
+ * One row of the Radio engine picker: an engine this build has, and whether it can serve
+ * right now. `available` false means the row is shown but not selectable, with a hint to
+ * connect the service first — which is better than hiding it, because a listener who expects
+ * the option needs to know why it isn't there yet.
+ */
+data class RadioEngineOption(
+    val id: com.stash.core.data.radio.RadioEngineId,
+    val available: Boolean,
+)
+
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
     @ApplicationContext private val appContext: Context,
@@ -123,6 +142,7 @@ class SettingsViewModel @Inject constructor(
     private val streamingQualityPrefs: StreamingQualityPreferences,
     private val qbdlxCredentialStore: QbdlxCredentialStore,
     private val losslessAvailability: LosslessAvailability,
+    private val sourceProbe: SourceProbe,
     private val qobuzAccountConnector: QobuzAccountConnector,
     private val likePreferences: LikePreferences,
     private val trackDao: TrackDao,
@@ -131,6 +151,10 @@ class SettingsViewModel @Inject constructor(
     private val streamingPreference: com.stash.core.data.prefs.StreamingPreference,
     private val crossfadePreference: com.stash.core.data.prefs.CrossfadePreference,
     private val autoplayRadioPreference: com.stash.core.data.prefs.AutoplayRadioPreference,
+    private val radioEnginePreference: com.stash.core.data.prefs.RadioEnginePreference,
+    private val radioEngines: com.stash.core.data.radio.RadioEngines,
+    private val radioStartPreference: com.stash.core.data.prefs.RadioStartPreference,
+    private val radioDepthPreference: com.stash.core.data.prefs.RadioDepthPreference,
     private val headphonePreference: com.stash.core.data.prefs.HeadphonePreference,
     private val databaseBackupManager: DatabaseBackupManager,
     private val listenBrainzPreference: com.stash.core.data.listenbrainz.ListenBrainzPreference,
@@ -296,9 +320,12 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             val valid = runCatching { listenBrainzApiClient.validateToken(token) }.getOrDefault(false)
             if (valid) {
-                listenBrainzPreference.connect(token, System.currentTimeMillis())
-                _listenBrainzTokenInput.value = ""
-                _listenBrainzTransient.value = null
+                _listenBrainzTransient.value = if (savedLogin { listenBrainzPreference.connect(token, System.currentTimeMillis()) }) {
+                    _listenBrainzTokenInput.value = ""
+                    null
+                } else {
+                    com.stash.feature.settings.components.ListenBrainzState.Error(CONNECT_SAVE_FAILED)
+                }
             } else {
                 _listenBrainzTransient.value =
                     com.stash.feature.settings.components.ListenBrainzState.Error(
@@ -306,6 +333,18 @@ class SettingsViewModel @Inject constructor(
                     )
             }
         }
+    }
+
+    /** Runs [save], which seals a login before storing it: false when this phone's Keystore would not (nothing was stored). */
+    private suspend fun savedLogin(save: suspend () -> Unit): Boolean = try {
+        save()
+        true
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        // Never the exception's text: it could quote the login.
+        android.util.Log.w("SettingsVM", "sign-in not saved: ${e.javaClass.simpleName}")
+        false
     }
 
     fun onDisconnectListenBrainz() {
@@ -436,6 +475,43 @@ class SettingsViewModel @Inject constructor(
             true,
         )
 
+    /** Which engine builds stations: Stash's Last.fm graph, or YouTube Music. Stash by default. */
+    val radioEngine: kotlinx.coroutines.flow.StateFlow<com.stash.core.data.radio.RadioEngineId> =
+        radioEnginePreference.engine.stateIn(
+            viewModelScope,
+            kotlinx.coroutines.flow.SharingStarted.WhileSubscribed(5_000),
+            com.stash.core.data.prefs.RadioEnginePreferencesManager.DEFAULT,
+        )
+
+    /**
+     * The engines this build actually has, and whether each can serve right now — the picker
+     * shows only these, so a build without the YouTube Music module can't offer it, and an
+     * install with no account is told to connect one rather than being handed a choice that
+     * silently does nothing.
+     *
+     * Re-read whenever the choice changes, since that is when a listener has just come back
+     * from connecting (or disconnecting) an account, and it is the only signal this screen
+     * gets.
+     */
+    val radioEngineOptions: kotlinx.coroutines.flow.StateFlow<List<RadioEngineOption>> =
+        radioEnginePreference.engine
+            .map { chosen ->
+                radioEngines.all().map { engine ->
+                    // The engine in use is always selectable: a choice that became unavailable
+                    // must still be switchable away from.
+                    RadioEngineOption(
+                        id = engine.id,
+                        available = engine.id == chosen || engine.available(),
+                    )
+                }
+            }
+            .catch { emit(emptyList()) }
+            .stateIn(
+                viewModelScope,
+                kotlinx.coroutines.flow.SharingStarted.WhileSubscribed(5_000),
+                radioEngines.all().map { RadioEngineOption(it.id, available = true) },
+            )
+
     val headphoneResumeOnReconnect: kotlinx.coroutines.flow.StateFlow<Boolean> =
         headphonePreference.resumeOnReconnect.stateIn(
             viewModelScope,
@@ -449,6 +525,34 @@ class SettingsViewModel @Inject constructor(
 
     fun onAutoplayRadioToggle(enabled: Boolean) {
         viewModelScope.launch { autoplayRadioPreference.setEnabled(enabled) }
+    }
+
+    fun onRadioEngineChange(engine: com.stash.core.data.radio.RadioEngineId) {
+        viewModelScope.launch { radioEnginePreference.setEngine(engine) }
+    }
+
+    /** "Start radio right away": a radio button starts the station from the saved engine and reach, no sheet. Off by default. */
+    val radioStartAtOnce: kotlinx.coroutines.flow.StateFlow<Boolean> =
+        radioStartPreference.atOnce.stateIn(
+            viewModelScope,
+            kotlinx.coroutines.flow.SharingStarted.WhileSubscribed(5_000),
+            false,
+        )
+
+    fun onRadioStartAtOnceToggle(enabled: Boolean) {
+        viewModelScope.launch { radioStartPreference.setAtOnce(enabled) }
+    }
+
+    /** How far a Stash station reaches: the same saved choice as the Start a radio sheet's Close / Mixed / Far out. */
+    val radioReach: kotlinx.coroutines.flow.StateFlow<com.stash.core.data.radio.v2.RadioDepth> =
+        radioDepthPreference.depths.stateIn(
+            viewModelScope,
+            kotlinx.coroutines.flow.SharingStarted.WhileSubscribed(5_000),
+            com.stash.core.data.radio.v2.RadioDepth.DEFAULT,
+        )
+
+    fun onRadioReachChange(reach: com.stash.core.data.radio.v2.RadioDepth) {
+        viewModelScope.launch { radioDepthPreference.setDepth(reach) }
     }
 
     val crossfadeEnabled: kotlinx.coroutines.flow.StateFlow<Boolean> =
@@ -543,6 +647,13 @@ class SettingsViewModel @Inject constructor(
     private val _qobuzConnectError = MutableStateFlow<String?>(null)
     val qobuzConnectError: StateFlow<String?> = _qobuzConnectError
 
+    /** Settings › Lossless sources › Check again: the last check's verdict per ROUTING row id. */
+    private val _probe = MutableStateFlow<Map<String, ProbeState>>(emptyMap())
+    val sourceProbeResults: StateFlow<Map<String, ProbeState>> = _probe.asStateFlow()
+
+    private val _probing = MutableStateFlow(false)
+    val sourceProbing: StateFlow<Boolean> = _probing.asStateFlow()
+
     init {
         // Refresh on construction so the Diagnostics card shows the
         // correct enabled/disabled state on first frame. Cheap (a
@@ -550,6 +661,10 @@ class SettingsViewModel @Inject constructor(
         // Must follow _localState declaration: Kotlin initializes properties
         // top-to-bottom and refreshDiagnostics() writes to _localState.
         refreshDiagnostics()
+        // A switch flipped or an account connected makes the last check describe a list that is gone.
+        viewModelScope.launch {
+            losslessRouting.drop(1).collect { if (!_probing.value) _probe.value = emptyMap() }
+        }
     }
 
     /**
@@ -1056,7 +1171,10 @@ class SettingsViewModel @Inject constructor(
             val result = lastFmApiClient.getSession(override.token)
             result.fold(
                 onSuccess = { (username, sessionKey) ->
-                    lastFmSessionPreference.save(LastFmSession(username, sessionKey))
+                    if (!savedLogin { lastFmSessionPreference.save(LastFmSession(username, sessionKey)) }) {
+                        _localState.update { it.copy(lastFmAuthOverride = LastFmAuthState.Error(CONNECT_SAVE_FAILED)) }
+                        return@launch
+                    }
                     // Loves held back by the old session go now, their tries counted from zero
                     retryLikesAfterSignIn(com.stash.core.data.social.Destination.LAST_FM)
                     // Issue #255: the connection just became a SOURCE. Reconcile
@@ -2039,8 +2157,44 @@ class SettingsViewModel @Inject constructor(
                     _qobuzConnectError.value = "That account has no lossless subscription — Qobuz only serves FLAC to paid plans."
                 QobuzLoginResult.Error ->
                     _qobuzConnectError.value = "Couldn't reach Qobuz. Check your connection and try again."
+                QobuzLoginResult.NotSaved -> _qobuzConnectError.value = CONNECT_SAVE_FAILED
             }
             _qobuzConnecting.value = false
+        }
+    }
+
+    /**
+     * Connect with a pasted Qobuz user_auth_token instead of email + password. [onConnected] runs
+     * after a successful connect, so the screen can clear the field (the token is not kept anywhere
+     * on screen once it is stored). Every failure, whatever its kind, ends as a message: nothing
+     * thrown here may reach the crash reporter, and the token is never put in a message or a log.
+     */
+    fun onConnectQobuzToken(token: String, onConnected: () -> Unit = {}) {
+        if (token.isBlank()) {
+            _qobuzConnectError.value = "Paste your Qobuz user auth token."
+            return
+        }
+        viewModelScope.launch {
+            _qobuzConnecting.value = true
+            _qobuzConnectError.value = null
+            try {
+                when (qobuzAccountConnector.connectWithToken(token)) {
+                    is QobuzLoginResult.Success -> onConnected()
+                    QobuzLoginResult.InvalidCredentials ->
+                        _qobuzConnectError.value = "That token was rejected. It may be expired, from a different app, or have a stray character in it."
+                    QobuzLoginResult.FreeAccount ->
+                        _qobuzConnectError.value = "That account has no lossless subscription — Qobuz only serves FLAC to paid plans."
+                    QobuzLoginResult.Error ->
+                        _qobuzConnectError.value = "Couldn't reach Qobuz. Check your connection and try again."
+                    QobuzLoginResult.NotSaved -> _qobuzConnectError.value = CONNECT_SAVE_FAILED
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _qobuzConnectError.value = "Couldn't connect that token. Please try again."
+            } finally {
+                _qobuzConnecting.value = false
+            }
         }
     }
 
@@ -2050,6 +2204,34 @@ class SettingsViewModel @Inject constructor(
             qobuzAccountConnector.disconnect()
             // The email clears itself — disconnect() removes the DataStore key.
             _qobuzConnectError.value = null
+        }
+    }
+
+    /**
+     * Settings › Lossless sources › Check again. Waits for the real routing rows (the list is empty
+     * until its first emission), probes only the rows that are set up, and drops the answer if the
+     * rows changed while it ran: it would describe a list that is gone.
+     */
+    fun onCheckSources() {
+        if (_probing.value) return
+        _probing.value = true
+        viewModelScope.launch {
+            try {
+                val rows = losslessRouting.first { it.isNotEmpty() }
+                _probe.value = rows.filter { it.state != RoutingState.NOT_CONFIGURED }
+                    .associate { it.id to ProbeState.Checking }
+                val result = try {
+                    sourceProbe.probeAll(rows)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    rows.filter { it.state != RoutingState.NOT_CONFIGURED }
+                        .associate { it.id to ProbeState.NotAnswering }
+                }
+                _probe.value = if (losslessRouting.value == rows) result else emptyMap()
+            } finally {
+                _probing.value = false
+            }
         }
     }
 

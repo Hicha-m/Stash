@@ -78,6 +78,9 @@ import com.stash.core.ui.components.ShareTrackSheet
 import com.stash.core.ui.components.SheetOptionRow
 import com.stash.core.ui.components.TrackListItem
 import com.stash.core.ui.components.TrackOptionsSheet
+import com.stash.core.ui.components.LocalMusicPages
+import com.stash.core.ui.components.viewAlbumOf
+import com.stash.core.ui.components.viewArtistOf
 import com.stash.core.ui.components.TrackRowFitScope
 import com.stash.core.ui.components.bottomChromePadding
 import com.stash.core.ui.theme.StashTheme
@@ -104,6 +107,8 @@ fun HistoryScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val nowPlayingId by viewModel.nowPlayingTrackId.collectAsStateWithLifecycle()
+    // Other devices' names, for a listen's "Studio Laptop · 2:23 AM".
+    val deviceNames by viewModel.deviceNames.collectAsStateWithLifecycle()
     val playlists by viewModel.userPlaylists.collectAsStateWithLifecycle(initialValue = emptyList())
     val context = LocalContext.current
     val use24Hour = remember(context) { DateFormat.is24HourFormat(context) }
@@ -229,7 +234,7 @@ fun HistoryScreen(
                                     isPlaying = track.id == nowPlayingId,
                                     onClick = { viewModel.play(row) },
                                     onLongPress = { optionsFor = row },
-                                    trailingText = ListeningLabels.rowTrailing(time, ListeningLabels.origin(row.event.originDevice)),
+                                    trailingText = ListeningLabels.rowTrailing(time, ListeningLabels.origin(row.event.originDevice, deviceNames)),
                                 )
                             }
                         }
@@ -270,6 +275,7 @@ fun HistoryScreen(
         )
     }
 
+    val musicPages = LocalMusicPages.current
     optionsFor?.let { row ->
         val sheetState = rememberModalBottomSheetState()
         val track = remember(row.track) { row.track.toDomain() }
@@ -286,6 +292,8 @@ fun HistoryScreen(
                 onStartRadio = { viewModel.startRadio(it); optionsFor = null },
                 onSaveToPlaylist = { saveTrack = it; optionsFor = null },
                 onShare = { shareTrack = it; optionsFor = null },
+                onViewAlbum = musicPages.viewAlbumOf { optionsFor = null },
+                onViewArtist = musicPages.viewArtistOf { optionsFor = null },
                 onDismiss = { optionsFor = null },
                 extraOptions = {
                     SheetOptionRow(

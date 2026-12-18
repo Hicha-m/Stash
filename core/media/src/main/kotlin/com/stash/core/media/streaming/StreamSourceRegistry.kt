@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import com.stash.core.addons.ResolveDeadline
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
@@ -253,7 +254,10 @@ class StreamSourceRegistry internal constructor(
             // find this track", and RefreshingDataSource's open() threw a
             // non-IOException Media3 never retries. doResolve still records it.
             withTimeoutOrNull(LazyResolvingDataSource.RESOLVE_DEADLINE_MS) {
-                doResolve(track, allowYouTube, allowYtDlp, speculative, secondAsk)
+                // The rungs may ask how much of the deadline is left (a Mornye extension keeps time for the sources after it).
+                withContext(ResolveDeadline(LazyResolvingDataSource.RESOLVE_DEADLINE_MS)) {
+                    doResolve(track, allowYouTube, allowYtDlp, speculative, secondAsk)
+                }
             }
         }
         val existing = inFlightResolves.putIfAbsent(key, fresh)
@@ -304,6 +308,26 @@ class StreamSourceRegistry internal constructor(
      */
     suspend fun resolveLosslessOnly(track: TrackEntity): StreamUrl? =
         resolveOnce(track, allowYouTube = false, allowYtDlp = true, speculative = false, secondAsk = true)
+
+    /**
+     * What Tidal's cached match says [track] is, when a play of it now would ask the Tidal rung:
+     * free to read (no request, none of the daily allowance), for showing a song matched before
+     * by its Tidal title and cover as it starts, before its stream is found. Null when Tidal would
+     * not be asked or would not answer as things stand: a test toggle forcing another source, the
+     * Lossless switch off, Data saver applying, Tidal switched off or not set up, its pool busy,
+     * the day's allowance spent, nothing cached, or a cached miss ([TidalStreamResolver.cachedCatalog]).
+     *
+     * A guess, never the truth: a source ahead of Tidal in the play order may answer first, and
+     * Tidal may fail when asked. What the song really plays is told when its stream opens, and
+     * what is shown follows that ([PlayingAsKeeper]).
+     */
+    suspend fun cachedCatalog(track: TrackEntity): com.stash.core.model.CatalogDetails? {
+        if (streamingPreference.isForceQbdlxOnly() || streamingPreference.isForceYouTubeFallback()) return null
+        if (!losslessPrefs.enabledNow()) return null
+        if (qualityPolicy?.dataSaverApplies() == true) return null
+        if (playOrder?.switchedOffNow()?.contains(PlayOrder.TIDAL) == true) return null
+        return tidal?.cachedCatalog(track)
+    }
 
     /**
      * Shared scope for in-flight resolves. Mirrors
@@ -421,10 +445,13 @@ class StreamSourceRegistry internal constructor(
                 // on: empty, nothing else is read, and the chain is unchanged.
                 val addonRungs = if (allowYtDlp && losslessRungs) addons?.rungs().orEmpty() else emptyList()
                 val addonTier = if (addonRungs.isEmpty()) null else qualityPolicy?.streamingTier()
+                // A look-ahead never starts a Mornye extension's download on a metered network (it downloads the song to
+                // play it: data spent on a song that may never be played). Asked only when a Mornye rung is there.
+                val holdMornyeAhead = speculative && addonRungs.any { it.isMornye } && qualityPolicy?.isMetered() == true
                 val addAddon = { rung: AddonStreamRung ->
                     // A look-ahead stops at a metered add-on, as at Tidal: no allowance spent on
                     // a song the user may never play, and no lossy URL cached ahead of it.
-                    if (speculative && rung.spendsQuota) {
+                    if (speculative && (rung.spendsQuota || (rung.isMornye && holdMornyeAhead))) {
                         add(ADDON_DEFERRED to { _: TrackEntity -> null })
                     } else {
                         add(rung.name to { t: TrackEntity -> rung.resolve(t, addonTier) })
@@ -483,8 +510,9 @@ class StreamSourceRegistry internal constructor(
                 val lossyRungs = if (allowYouTube && allowYtDlp) order.sorted(addons?.lossyRungs().orEmpty()) { it.name } else emptyList()
                 if (lossyRungs.isNotEmpty()) {
                     val lossyQuality = qualityPolicy?.lossyQuality() ?: LossyQuality.FULL
+                    val holdMornyeLossyAhead = speculative && lossyRungs.any { it.isMornye } && qualityPolicy?.isMetered() == true
                     lossyRungs.forEach { rung ->
-                        if (speculative && rung.spendsQuota) {
+                        if (speculative && (rung.spendsQuota || (rung.isMornye && holdMornyeLossyAhead))) {
                             add(ADDON_LOSSY_DEFERRED to { _: TrackEntity -> null })
                         } else {
                             add(rung.lossyName to { t: TrackEntity -> rung.resolveLossy(t, lossyQuality) })

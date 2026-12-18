@@ -300,7 +300,42 @@ data class SourceResult(
      * refused before a segment is fetched ([LosslessUrlDownloader.PreviewException]).
      */
     val songMs: Long = 0L,
+
+    /**
+     * Set for a song kept from a Mornye extension: the song is a file made in the engine, not a URL, so [downloadUrl] is
+     * never fetched ([LosslessUrlDownloader] moves the engine's file instead).
+     */
+    val mornyeKeep: MornyeKeep? = null,
+
+    /**
+     * What the catalog this match came from says the recording is: its title (version words and
+     * all), artist, album when it said, and cover. Set by Tidal, the user's own Qobuz and an
+     * official add-on; null from any other source (an unofficial add-on gives none, by the rule
+     * that keeps its cover out). The download writes them into the file's tags and embeds that
+     * cover, so the file says what its audio is; the row's own words are left alone.
+     */
+    val catalog: com.stash.core.model.CatalogDetails? = null,
 )
+
+/** Which song of which Mornye extension to keep, and the quality range asked for. */
+data class MornyeKeep(
+    val addon: com.stash.core.addons.InstalledAddon,
+    val remoteId: String,
+    val request: com.stash.addons.contract.StreamRequest,
+    /** The song, to drop its match or stamp its miss when the extension cannot give it ([AddonRefs.keepFailed]). */
+    val query: TrackQuery,
+) {
+    /** What the engine said the kept file is, set by the downloader when the keep is done: the library records it. */
+    val kept: java.util.concurrent.atomic.AtomicReference<com.stash.core.addons.KeptSong?> = java.util.concurrent.atomic.AtomicReference(null)
+}
+
+/**
+ * Sources a download must not ask again in this attempt (a source whose keep just failed for a reason that is nobody's
+ * fault, such as a busy slot): [LosslessSourceRegistry.resolve] leaves them out.
+ */
+class SkipLosslessSources(val ids: Set<String>) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<SkipLosslessSources>
+}
 
 /**
  * Audio format expected from the source. Used by the resolver chain to

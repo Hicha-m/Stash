@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStoreFile
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.stash.core.data.db.entity.LyricsEntity
 import com.stash.core.data.db.entity.PlaylistEntity
 import com.stash.core.data.db.entity.PlaylistTrackCrossRef
 import com.stash.core.data.db.entity.TrackEntity
@@ -352,6 +353,80 @@ class DatabaseBackupExportScopeTest {
         }
     }
 
+    private val loginStores = listOf("qbdlx_creds", "auth_tokens", "lastfm_session", "listenbrainz", "tidal_install_pass", "owed_tag_lookups")
+
+    @Test fun `a settings backup never carries a login file, the Qobuz one included`() = runTest {
+        val files = loginStores.flatMap { n -> context.preferencesDataStoreFile(n).let { listOf(it, File(it.path + ".tmp")) } }
+        val theme = context.preferencesDataStoreFile("theme_preferences")
+        theme.parentFile?.mkdirs()
+        for (f in files + theme) f.writeText("secret-" + f.name)
+        try {
+            for (scope in listOf(BackupExportScope.SETTINGS_ONLY, BackupExportScope.EVERYTHING)) {
+                manager.exportDatabase(Uri.fromFile(out), scope).getOrThrow()
+                ZipFile(out).use { zip ->
+                    val inZip = zip.entries().toList().map { it.name }
+                    assertTrue("other settings still ride along", "datastore/theme_preferences.preferences_pb" in inZip)
+                    for (f in files) assertTrue("${f.name} must not ($scope)", "datastore/${f.name}" !in inZip)
+                }
+            }
+        } finally {
+            for (f in files + theme) f.delete()
+        }
+    }
+
+    @Test fun `a settings restore never writes a login file, even from a crafted archive`() = runTest {
+        val zipFile = File(context.cacheDir, "logins-${System.nanoTime()}.zip")
+        ZipOutputStream(FileOutputStream(zipFile)).use { zip ->
+            zip.putNextEntry(ZipEntry("manifest.json"))
+            zip.write("""{"dbSchemaVersion":1,"exportTimestamp":1,"scope":"SETTINGS_ONLY"}""".toByteArray())
+            zip.closeEntry()
+            // One harmless setting, so the archive has settings to restore at all.
+            zip.putNextEntry(ZipEntry("datastore/theme_preferences.preferences_pb"))
+            zip.write("theme".toByteArray())
+            zip.closeEntry()
+            for (n in loginStores) {
+                zip.putNextEntry(ZipEntry("datastore/$n.preferences_pb"))
+                zip.write("planted-$n".toByteArray())
+                zip.closeEntry()
+            }
+        }
+        val live = loginStores.map { context.preferencesDataStoreFile(it) }
+        val theme = context.preferencesDataStoreFile("theme_preferences")
+        live.first().parentFile?.mkdirs()
+        theme.delete()
+        // One phone already signed in (its file must survive untouched), the rest never were.
+        live.first().writeText("mine")
+        live.drop(1).forEach { it.delete() }
+        try {
+            val result = manager.importDatabase(Uri.fromFile(zipFile), BackupImportScope.SETTINGS_REPLACE)
+            assertTrue("restore failed: ${result.exceptionOrNull()}", result.isSuccess)
+            assertEquals("the phone's own login is kept", "mine", live.first().readText())
+            for (f in live.drop(1)) assertFalse("${f.name} must not be written", f.exists())
+            assertEquals("the other settings are restored", "theme", theme.readText())
+        } finally {
+            theme.delete()
+            live.forEach { it.delete() }
+            zipFile.delete()
+        }
+    }
+
+    @Test fun `Android's own backup and device transfer leave out the same files`() {
+        // core/data's tests run with the module as the working directory.
+        val xml = File("../../app/src/main/res/xml/data_extraction_rules.xml").readText()
+        val sections = listOf("cloud-backup", "device-transfer").associateWith { tag ->
+            xml.substringAfter("<$tag>").substringBefore("</$tag>")
+        }
+        for ((tag, body) in sections) {
+            for (name in NEVER_BACKED_UP_FILES) {
+                val file = if (name.endsWith(".preferences_pb")) name else "$name.preferences_pb"
+                assertTrue("$tag must exclude datastore/$file", body.contains("path=\"datastore/$file\""))
+            }
+            for (path in NEVER_BACKED_UP_NO_BACKUP_PATHS) {
+                assertTrue("$tag must exclude no_backup/$path", body.contains("path=\"no_backup/$path\""))
+            }
+        }
+    }
+
     @Test fun `settings leave out the add-ons' own files`() = runTest {
         val names = listOf("user_addons", "addon_manifests", "addon_index")
         val files = names.flatMap { n -> context.preferencesDataStoreFile(n).let { listOf(it, File(it.path + ".tmp")) } }
@@ -485,6 +560,45 @@ class DatabaseBackupExportScopeTest {
             lossless.delete()
             zipFile.delete()
         }
+    }
+
+    /**
+     * Spicy Lyrics' terms (§5): what its API returned is never handed out as a file, and a backup is one. Its rows
+     * leave the archived copy only, the text is not left behind in the file's free pages, and the songs lose their
+     * fetch stamp so a restore looks their lyrics up again.
+     */
+    @Test fun `a backup carries no Spicy Lyrics lyrics, and their songs look lyrics up again after a restore`() = runTest {
+        seed()
+        val ids = db.trackDao().getAllForIntegrityScan().associate { it.title to it.id }
+        val spicy = ids.getValue("Marked")
+        val other = ids.getValue("In Liked Songs")
+        fun row(trackId: Long, source: String, words: String) = LyricsEntity(
+            trackId = trackId, plainText = words, syncedLrc = "[00:01.00]$words", instrumental = false,
+            language = null, source = source, sourceLyricsId = "1", fetchedAt = 5L,
+        )
+        db.lyricsDao().upsert(row(spicy, "spicy-lyrics", "zebraquagga from spicy"))
+        db.lyricsDao().upsert(row(other, "lrclib", "okapi from lrclib"))
+        db.trackDao().setLyricsFetchedAt(spicy, 5L)
+        db.trackDao().setLyricsFetchedAt(other, 5L)
+
+        manager.exportDatabase(Uri.fromFile(out), BackupExportScope.LIBRARY_ONLY).getOrThrow()
+
+        val (zip, exported) = openExported()
+        try {
+            assertEquals(null, exported.lyricsDao().get(spicy))
+            assertEquals("lrclib", exported.lyricsDao().get(other)?.source)
+            val stamps = exported.trackDao().getAllForIntegrityScan().associate { it.title to it.lyricsFetchedAt }
+            assertEquals("no stamp: the song is looked up again", null, stamps["Marked"])
+            assertEquals(5L, stamps["In Liked Songs"])
+            val raw = zip.getInputStream(zip.getEntry("stash.db")).readBytes().toString(Charsets.ISO_8859_1)
+            assertFalse("the deleted text must not linger in the file", "zebraquagga" in raw)
+            assertTrue("okapi" in raw)
+        } finally {
+            exported.close(); zip.close()
+        }
+        // The phone's own library is not touched.
+        assertEquals("spicy-lyrics", db.lyricsDao().get(spicy)?.source)
+        assertEquals(5L, db.trackDao().getAllForIntegrityScan().first { it.id == spicy }.lyricsFetchedAt)
     }
 
     @Test fun `the manifest records which scope produced the archive`() = runTest {
